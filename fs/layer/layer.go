@@ -52,6 +52,7 @@ import (
 	"time"
 
 	"github.com/awslabs/soci-snapshotter/cache"
+	"github.com/awslabs/soci-snapshotter/cas"
 	"github.com/awslabs/soci-snapshotter/config"
 
 	backgroundfetcher "github.com/awslabs/soci-snapshotter/fs/backgroundfetcher"
@@ -83,6 +84,8 @@ const (
 	defaultMaxLRUCacheEntry   = 10
 	defaultMaxCacheFds        = 10
 	memoryCacheType           = "memory"
+
+	defaultCASSweepInterval = 2 * time.Minute
 )
 
 // Layer represents a layer.
@@ -136,6 +139,9 @@ type Resolver struct {
 	overlayOpaqueType OverlayOpaqueType
 	bgFetcher         *backgroundfetcher.BackgroundFetcher
 	prefetchSemaphore *semaphore.Weighted
+	// casStore is the node-global content-addressed store for the CDC CAS
+	// overlay, shared across all layers. nil when the overlay is disabled.
+	casStore *cas.Store
 }
 
 // NewResolver returns a new layer resolver.
@@ -177,6 +183,18 @@ func NewResolver(root string, cfg config.FSConfig, resolveHandlers map[string]re
 		prefetchSem = semaphore.NewWeighted(cfg.PrefetchConfig.MaxConcurrency)
 	}
 
+	var casStore *cas.Store
+	if cfg.ContentAddressedCache {
+		s, err := cas.NewStore(cas.StoreConfig{
+			Root:          filepath.Join(root, "cas-content"),
+			SweepInterval: defaultCASSweepInterval,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create CAS content store: %w", err)
+		}
+		casStore = s
+	}
+
 	return &Resolver{
 		rootDir:           root,
 		resolver:          remote.NewResolver(cfg.BlobConfig, resolveHandlers),
@@ -189,6 +207,7 @@ func NewResolver(root string, cfg config.FSConfig, resolveHandlers map[string]re
 		overlayOpaqueType: overlayOpaqueType,
 		bgFetcher:         bgFetcher,
 		prefetchSemaphore: prefetchSem,
+		casStore:          casStore,
 	}, nil
 }
 
@@ -248,7 +267,7 @@ func (r *Resolver) Evict(name string) {
 
 // Resolve resolves a layer based on the passed layer blob information.
 // prefetchDesc is optional - if provided, it will be used for prefetching spans
-func (r *Resolver) Resolve(ctx context.Context, hosts []docker.RegistryHost, refspec reference.Spec, desc, sociDesc ocispec.Descriptor, opCounter *FuseOperationCounter, disableVerification bool, prefetchDesc *ocispec.Descriptor, metadataOpts ...metadata.Option) (_ Layer, retErr error) {
+func (r *Resolver) Resolve(ctx context.Context, hosts []docker.RegistryHost, refspec reference.Spec, desc, sociDesc ocispec.Descriptor, opCounter *FuseOperationCounter, disableVerification bool, prefetchDesc *ocispec.Descriptor, casDesc *ocispec.Descriptor, metadataOpts ...metadata.Option) (_ Layer, retErr error) {
 	name := refspec.String() + "/" + desc.Digest.String()
 
 	// Wait if resolving this layer is already running. The result
@@ -374,6 +393,17 @@ func (r *Resolver) Resolve(ctx context.Context, hosts []docker.RegistryHost, ref
 	if err != nil {
 		return nil, fmt.Errorf("error creating span manager: %w", err)
 	}
+	// Attach the CDC CAS overlay if enabled and this layer has a CAS index.
+	// Best-effort: any failure falls back to the stock span path.
+	if r.casStore != nil && casDesc != nil {
+		if idx, err := r.loadCASIndex(ctx, *casDesc); err != nil {
+			log.G(ctx).WithError(err).Warnf("failed to load CAS index for layer %s; using span path", desc.Digest)
+		} else {
+			spanManager.AttachCAS(idx, r.casStore)
+			log.G(ctx).Debugf("attached CAS overlay for layer %s", desc.Digest)
+		}
+	}
+
 	var bgLayerResolver backgroundfetcher.Resolver
 	if r.bgFetcher != nil {
 		bgLayerResolver = backgroundfetcher.NewSequentialResolver(desc.Digest, spanManager)
@@ -636,6 +666,33 @@ func (r *Resolver) executePrefetch(ctx context.Context, spanManager *spanmanager
 
 	wg.Wait()
 	return nil
+}
+
+// loadCASIndex fetches the CAS index blob and mmaps it. The blob is copied to a
+// temp file (mmap needs a file); the file is unlinked immediately after mapping
+// — the mapping keeps the inode alive, so the index consumes no named disk
+// entry and, crucially, no Go heap.
+func (r *Resolver) loadCASIndex(ctx context.Context, casDesc ocispec.Descriptor) (*cas.Index, error) {
+	reader, err := r.artifactStore.Fetch(ctx, casDesc)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch CAS index %s: %w", casDesc.Digest, err)
+	}
+	defer reader.Close()
+
+	tmp, err := os.CreateTemp(r.rootDir, "cas-index-*.bin")
+	if err != nil {
+		return nil, err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := io.Copy(tmp, reader); err != nil {
+		tmp.Close()
+		return nil, err
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	return cas.OpenIndex(tmpName)
 }
 
 func (r *Resolver) loadPrefetchArtifact(ctx context.Context, prefetchDesc *ocispec.Descriptor) (*soci.PrefetchArtifact, error) {

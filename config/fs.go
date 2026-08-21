@@ -55,6 +55,11 @@ type FSConfig struct {
 	NoPrometheus                   bool   `toml:"no_prometheus"`
 	MountTimeoutSec                int64  `toml:"mount_timeout_sec"`
 	FuseMetricsEmitWaitDurationSec int64  `toml:"fuse_metrics_emit_wait_duration_sec"`
+	// ContentAddressedCache enables the experimental CDC CAS overlay: reads
+	// consult a node-global, content-addressed store of uncompressed chunks
+	// (deduplicated across layers) before touching spans. Requires images built
+	// with `soci create --cas`. SCAFFOLD / experimental.
+	ContentAddressedCache bool `toml:"content_addressed_cache"`
 
 	RetryableHTTPClientConfig `toml:"http"`
 	BlobConfig                `toml:"blob"`

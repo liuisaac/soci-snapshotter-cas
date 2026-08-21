@@ -24,8 +24,10 @@ import (
 	"io"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/awslabs/soci-snapshotter/cache"
+	"github.com/awslabs/soci-snapshotter/cas"
 	commonmetrics "github.com/awslabs/soci-snapshotter/fs/metrics/common"
 	"github.com/awslabs/soci-snapshotter/util/ioutils"
 	"github.com/awslabs/soci-snapshotter/ztoc"
@@ -55,6 +57,14 @@ type SpanManager struct {
 	layerSha                          digest.Digest
 	maxSpanVerificationFailureRetries int
 	closeOnce                         sync.Once
+
+	// CDC CAS overlay (optional). When casIndex/casStore are non-nil, reads
+	// consult the content store before touching spans, and opportunistically
+	// publish fully-in-hand chunks on a miss. All nil-guarded: when absent, the
+	// read path is byte-for-byte the stock span path.
+	casIndex   *cas.Index
+	casStore   *cas.Store
+	casDigests []string // held for Unref at Close; built once at attach
 }
 
 type spanInfo struct {
@@ -215,9 +225,32 @@ func (m *SpanManager) resolveSpan(spanID compression.SpanID) error {
 	return err
 }
 
+// AttachCAS wires an (already-mmap'd) CAS index and the node-global content
+// store into this span manager, enabling the overlay for subsequent reads. It
+// Refs every chunk digest so the store's janitor keeps this layer's content
+// resident while mounted. Safe to call with nil args (no-op).
+func (m *SpanManager) AttachCAS(index *cas.Index, store *cas.Store) {
+	if index == nil || store == nil {
+		return
+	}
+	m.casIndex = index
+	m.casStore = store
+	m.casDigests = index.Digests()
+	store.Ref(m.casDigests)
+}
+
 // GetContents returns a reader for the requested contents. The contents may be
 // across multiple spans.
 func (m *SpanManager) GetContents(startUncompOffset, endUncompOffset compression.Offset) (io.ReadCloser, error) {
+	if m.casIndex != nil && m.casStore != nil {
+		return m.getContentsCAS(startUncompOffset, endUncompOffset)
+	}
+	return m.getContentsFromSpans(startUncompOffset, endUncompOffset)
+}
+
+// getContentsFromSpans is the stock span path: fan out one goroutine per span
+// covering the range and concatenate.
+func (m *SpanManager) getContentsFromSpans(startUncompOffset, endUncompOffset compression.Offset) (io.ReadCloser, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	si := m.getSpanInfo(startUncompOffset, endUncompOffset)
@@ -242,6 +275,92 @@ func (m *SpanManager) GetContents(startUncompOffset, endUncompOffset compression
 		return nil, err
 	}
 	return ioutils.NewMultiReadCloser(spanReaders), nil
+}
+
+// getContentsCAS serves [start, end) through the CAS overlay.
+//
+// Chunks partition the uncompressed stream, so the range is fully covered by
+// the entries returned from Lookup (the first/last may extend past the range
+// edges). For each overlapping chunk:
+//
+//   - HIT  (resident in the content store): serve the requested slice straight
+//     from the store — no span, no inflate, no registry.
+//   - MISS, chunk fully inside [start, end): fetch the whole chunk via the span
+//     path, publish it to the store (this is "publish every chunk we read"),
+//     and serve it from the in-hand bytes.
+//   - MISS, edge straddler (chunk crosses start or end): serve the overlap via
+//     the span path but DO NOT publish — we don't hold the whole chunk, and v1
+//     never issues a completion fetch. Deferred, not lost: a future read whose
+//     range fully contains this chunk will publish it.
+func (m *SpanManager) getContentsCAS(start, end compression.Offset) (io.ReadCloser, error) {
+	entries := m.casIndex.Lookup(uint64(start), uint64(end))
+	if len(entries) == 0 {
+		// No chunk coverage (e.g. index built for a different range); fall back.
+		return m.getContentsFromSpans(start, end)
+	}
+
+	readers := make([]io.ReadCloser, 0, len(entries))
+	closeAll := func() {
+		for _, r := range readers {
+			r.Close()
+		}
+	}
+
+	for _, e := range entries {
+		cStart := compression.Offset(e.Uoff)
+		cEnd := compression.Offset(e.End())
+		ovStart := cStart
+		if start > ovStart {
+			ovStart = start
+		}
+		ovEnd := cEnd
+		if end < ovEnd {
+			ovEnd = end
+		}
+		digestHex := e.DigestHex()
+
+		// HIT: serve the overlap directly from the content store.
+		if f, err := m.casStore.Open(digestHex); err == nil {
+			off := int64(ovStart - cStart)
+			size := int64(ovEnd - ovStart)
+			sr := io.NewSectionReader(f, off, size)
+			readers = append(readers, ioutils.NewSectionReadCloser(sr, f))
+			continue
+		}
+
+		fullyInRange := cStart >= start && cEnd <= end
+		if fullyInRange {
+			// MISS on a fully-in-hand chunk: read the whole chunk via spans,
+			// publish it, serve from the buffer.
+			rc, err := m.getContentsFromSpans(cStart, cEnd)
+			if err != nil {
+				closeAll()
+				return nil, err
+			}
+			buf, err := io.ReadAll(rc)
+			rc.Close()
+			if err != nil {
+				closeAll()
+				return nil, err
+			}
+			// Publish is best-effort: a failure must not fail the read.
+			if err := m.casStore.Publish(digestHex, buf); err != nil {
+				log.L.WithError(err).Debugf("cas: publish %s failed", digestHex)
+			}
+			readers = append(readers, io.NopCloser(bytes.NewReader(buf)))
+			continue
+		}
+
+		// MISS on an edge straddler: serve the overlap only, do not publish.
+		rc, err := m.getContentsFromSpans(ovStart, ovEnd)
+		if err != nil {
+			closeAll()
+			return nil, err
+		}
+		readers = append(readers, rc)
+	}
+
+	return ioutils.NewMultiReadCloser(readers), nil
 }
 
 // getSpanInfo returns spanInfo from the offsets of the requested file
@@ -495,6 +614,14 @@ func (m *SpanManager) verifySpanContents(compressedData []byte, spanID compressi
 func (m *SpanManager) Close() {
 	m.closeOnce.Do(func() {
 		log.L.Debug("Spancache finalizer called. Cleaning up spancache")
+		if m.casStore != nil && m.casDigests != nil {
+			m.casStore.Unref(m.casDigests, time.Now())
+			m.casDigests = nil
+		}
+		if m.casIndex != nil {
+			m.casIndex.Close()
+			m.casIndex = nil
+		}
 		if m.zinfo != nil {
 			m.zinfo.Close()
 		}

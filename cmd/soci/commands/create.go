@@ -40,6 +40,7 @@ const (
 	minLayerSizeFlag       = "min-layer-size"
 	optimizationFlag       = "optimizations"
 	forceRecreateZtocsFlag = "force"
+	casFlag                = "cas"
 )
 
 var createZtocFlags = []cli.Flag{
@@ -62,6 +63,11 @@ var createZtocFlags = []cli.Flag{
 		Usage:   "Force recreate zTOCs for layers even if they already exist. Defaults to false.",
 		Value:   false,
 		Aliases: []string{"f"},
+	},
+	&cli.BoolFlag{
+		Name:  casFlag,
+		Usage: "(Experimental) Also build a content-addressed cache (CDC CAS) index blob per layer. Defaults to false.",
+		Value: false,
 	},
 }
 
@@ -131,6 +137,7 @@ var CreateCommand = &cli.Command{
 			soci.WithOptimizations(optimizations),
 			soci.WithArtifactsDb(artifactsDb),
 			soci.WithForceRecreateZtocs(forceRecreateZtocs),
+			soci.WithContentAddressedCache(cmd.Bool(casFlag)),
 		}
 
 		allPrefetchFiles, err := internal.ParsePrefetchFiles(cmd)

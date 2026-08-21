@@ -297,6 +297,7 @@ type builderConfig struct {
 	optimizations       []Optimization
 	forceRecreateZtocs  bool
 	prefetchPaths       []string
+	cas                 bool
 }
 
 func (b *builderConfig) hasOptimization(o Optimization) bool {
@@ -388,6 +389,16 @@ func WithArtifactsDb(db *ArtifactsDb) BuilderOption {
 	}
 }
 
+// WithContentAddressedCache enables the CDC CAS overlay: an extra FastCDC pass
+// per layer that publishes a standalone CAS index blob alongside each ztoc.
+// SCAFFOLD / experimental.
+func WithContentAddressedCache(enabled bool) BuilderOption {
+	return func(c *builderConfig) error {
+		c.cas = enabled
+		return nil
+	}
+}
+
 func WithPrefetchPaths(paths []string) BuilderOption {
 	return func(c *builderConfig) error {
 		c.prefetchPaths = paths
@@ -445,6 +456,13 @@ type IndexBuilder struct {
 	blobStore    store.Store
 	config       *builderConfig
 	ztocBuilder  *ztoc.Builder
+
+	// casDescs collects CAS index descriptors produced during a single build so
+	// they can be added to the index manifest (making them discoverable on the
+	// read side by the same referrers/annotation mechanism as ztocs). Guarded by
+	// casMu. SCAFFOLD.
+	casMu    sync.Mutex
+	casDescs []ocispec.Descriptor
 }
 
 // NewIndexBuilder returns an `IndexBuilder` that is used to create soci indices.
@@ -525,6 +543,11 @@ type ztocWithLayer struct {
 func (b *IndexBuilder) build(ctx context.Context, img images.Image, buildCfg buildConfig) (*IndexWithMetadata, error) {
 	platformMatcher := platforms.OnlyStrict(buildCfg.platform)
 	enablePrefetch := len(b.config.prefetchPaths) > 0
+
+	// Reset per-build CAS descriptor collection.
+	b.casMu.Lock()
+	b.casDescs = nil
+	b.casMu.Unlock()
 	// we get manifest descriptor before calling images.Manifest, since after calling
 	// images.Manifest, images.Children will error out when reading the manifest blob (this happens on containerd side)
 	imgManifestDesc, err := GetImageManifestDescriptor(ctx, b.contentStore, img.Target, platformMatcher)
@@ -607,6 +630,11 @@ func (b *IndexBuilder) build(ctx context.Context, img images.Image, buildCfg bui
 			ztocsDesc = append(ztocsDesc, *desc)
 		}
 	}
+	// Add CAS index blobs so the read side can discover them via the index
+	// manifest (same mechanism as ztocs / prefetch artifacts).
+	b.casMu.Lock()
+	ztocsDesc = append(ztocsDesc, b.casDescs...)
+	b.casMu.Unlock()
 
 	if len(ztocsDesc) == 0 {
 		return nil, ErrEmptyIndex
@@ -751,6 +779,13 @@ func (b *IndexBuilder) buildSociLayer(ctx context.Context, desc ocispec.Descript
 
 	fmt.Printf("layer %s -> ztoc %s\n", desc.Digest, ztocDesc.Digest)
 	b.addSociLayerAnnotations(&desc, &ztocDesc, toc)
+
+	if b.config.cas {
+		if _, err := b.buildAndPushCASIndex(ctx, desc.Digest, ztocDesc.Digest, compressionAlgo, tmpFile.Name()); err != nil {
+			return nil, nil, fmt.Errorf("failed to build cas index: %w", err)
+		}
+	}
+
 	return &ztocDesc, toc, nil
 }
 
