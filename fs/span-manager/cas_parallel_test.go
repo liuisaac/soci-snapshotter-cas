@@ -36,10 +36,12 @@ import (
 // index over its uncompressed stream, and returns a span manager with the index
 // and the (shared) store attached. The uncompressed bytes are returned for
 // verification.
-func buildCASLayer(t *testing.T, store *cas.Store, layerName, content string, spanSize compression.Offset) (*SpanManager, *ztoc.Ztoc, []byte) {
+func buildCASLayer(t testing.TB, store *cas.Store, layerName, content string, spanSize compression.Offset) (*SpanManager, *ztoc.Ztoc, []byte) {
 	t.Helper()
 	tarEntries := []testutil.TarEntry{testutil.File("f", content)}
-	toc, r, err := ztoc.BuildZtocReader(t, tarEntries, gzip.BestCompression, int64(spanSize))
+	// BuildZtocReader ignores its first arg; pass nil so this helper works from
+	// both tests (*testing.T) and benchmarks (*testing.B) via testing.TB.
+	toc, r, err := ztoc.BuildZtocReader(nil, tarEntries, gzip.BestCompression, int64(spanSize))
 	if err != nil {
 		t.Fatalf("build ztoc: %v", err)
 	}
@@ -90,7 +92,7 @@ func buildCASLayer(t *testing.T, store *cas.Store, layerName, content string, sp
 
 // makeContent produces content large enough to span many 64 KiB spans and many
 // ~1 MiB CDC chunks, so reads straddle both grids.
-func makeContent(t *testing.T, n int) string {
+func makeContent(t testing.TB, n int) string {
 	t.Helper()
 	r := testutil.NewTestRand(t)
 	return string(r.RandomByteData(int64(n)))
