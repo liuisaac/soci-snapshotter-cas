@@ -65,7 +65,21 @@ type SpanManager struct {
 	casIndex   *cas.Index
 	casStore   *cas.Store
 	casDigests []string // held for Unref at Close; built once at attach
+
+	// casInflated is a small, bounded, RAM-only LRU of transiently-inflated span
+	// buffers used by the CAS path. Under CAS the uncompressed tier is NOT written
+	// to the span cache; inflated spans live here only long enough to cut chunks
+	// out of them (and to spare a re-inflate when adjacent chunks straddle a span
+	// boundary). The durable uncompressed home is the content store (on disk).
+	casInflateMu    sync.Mutex
+	casInflated     map[compression.SpanID][]byte
+	casInflateOrder []compression.SpanID
 }
+
+// maxInflatedSpans bounds the transient inflate LRU. Small on purpose: it exists
+// to avoid re-inflating a neighbor when a chunk straddles a span boundary, not to
+// be a durable cache. Keep it a few spans (a few MiB) to stay RAM-neutral.
+const maxInflatedSpans = 4
 
 type spanInfo struct {
 	// starting span id of the requested contents
@@ -192,6 +206,21 @@ func (m *SpanManager) ResolveSpan(spanID compression.SpanID) error {
 		return ErrExceedMaxSpan
 	}
 
+	// Under CAS, "resolve" means warm the node-global content store for this
+	// span's uncompressed range, not the per-layer uncompressed span cache. Reuse
+	// the multiplexed read path and discard the bytes; the span is left at
+	// `fetched` (compressed cached), never `uncompressed`.
+	if m.casStore != nil && m.casIndex != nil {
+		s := m.spans[spanID]
+		rc, err := m.getContentsCAS(s.startUncompOffset, s.endUncompOffset)
+		if err != nil {
+			return err
+		}
+		defer rc.Close()
+		_, err = io.Copy(io.Discard, rc)
+		return err
+	}
+
 	s := m.spans[spanID]
 
 	if s.checkState(uncompressed) {
@@ -236,6 +265,7 @@ func (m *SpanManager) AttachCAS(index *cas.Index, store *cas.Store) {
 	m.casIndex = index
 	m.casStore = store
 	m.casDigests = index.Digests()
+	m.casInflated = make(map[compression.SpanID][]byte, maxInflatedSpans)
 	store.Ref(m.casDigests)
 }
 
@@ -277,21 +307,25 @@ func (m *SpanManager) getContentsFromSpans(startUncompOffset, endUncompOffset co
 	return ioutils.NewMultiReadCloser(spanReaders), nil
 }
 
-// getContentsCAS serves [start, end) through the CAS overlay.
+// getContentsCAS serves [start, end) through the parallel CAS path.
 //
-// Chunks partition the uncompressed stream, so the range is fully covered by
-// the entries returned from Lookup (the first/last may extend past the range
-// edges). For each overlapping chunk:
+// This is the flag-ON half of the multiplexer. It NEVER touches the uncompressed
+// span-cache tier: uncompressed bytes live only as chunks in the node-global
+// content store, and spans are inflated transiently (into the bounded LRU) only
+// to cut chunks out. The compressed span cache remains the durable per-layer
+// backing, so a GC'd chunk can be re-inflated without a re-fetch.
+//
+// Chunks partition the uncompressed stream, so [start, end) is fully covered by
+// the entries from Lookup (the first/last may extend past the edges). Per chunk:
 //
 //   - HIT  (resident in the content store): serve the requested slice straight
-//     from the store — no span, no inflate, no registry.
-//   - MISS, chunk fully inside [start, end): fetch the whole chunk via the span
-//     path, publish it to the store (this is "publish every chunk we read"),
-//     and serve it from the in-hand bytes.
-//   - MISS, edge straddler (chunk crosses start or end): serve the overlap via
-//     the span path but DO NOT publish — we don't hold the whole chunk, and v1
-//     never issues a completion fetch. Deferred, not lost: a future read whose
-//     range fully contains this chunk will publish it.
+//     from the store file — no inflate, no registry.
+//   - MISS, chunk fully inside [start, end): the overlap IS the whole chunk;
+//     materialize it from transiently-inflated spans, publish it, serve it.
+//   - MISS, edge straddler: serve the overlap. Publish only if every span the
+//     chunk touches is already resident in the inflate LRU (no extra inflate just
+//     to complete an edge) — otherwise defer; a future fully-containing read
+//     publishes it.
 func (m *SpanManager) getContentsCAS(start, end compression.Offset) (io.ReadCloser, error) {
 	entries := m.casIndex.Lookup(uint64(start), uint64(end))
 	if len(entries) == 0 {
@@ -328,39 +362,177 @@ func (m *SpanManager) getContentsCAS(start, end compression.Offset) (io.ReadClos
 			continue
 		}
 
-		fullyInRange := cStart >= start && cEnd <= end
-		if fullyInRange {
-			// MISS on a fully-in-hand chunk: read the whole chunk via spans,
-			// publish it, serve from the buffer.
-			rc, err := m.getContentsFromSpans(cStart, cEnd)
-			if err != nil {
-				closeAll()
-				return nil, err
-			}
-			buf, err := io.ReadAll(rc)
-			rc.Close()
-			if err != nil {
-				closeAll()
-				return nil, err
-			}
-			// Publish is best-effort: a failure must not fail the read.
-			if err := m.casStore.Publish(digestHex, buf); err != nil {
-				log.L.WithError(err).Debugf("cas: publish %s failed", digestHex)
-			}
-			readers = append(readers, io.NopCloser(bytes.NewReader(buf)))
-			continue
-		}
-
-		// MISS on an edge straddler: serve the overlap only, do not publish.
-		rc, err := m.getContentsFromSpans(ovStart, ovEnd)
+		// MISS: serve the overlap from transiently-inflated spans.
+		serveBuf, err := m.materializeRange(ovStart, ovEnd)
 		if err != nil {
 			closeAll()
 			return nil, err
 		}
-		readers = append(readers, rc)
+
+		if cStart >= start && cEnd <= end {
+			// Fully in range: serveBuf is exactly the chunk. Publish (best-effort).
+			if err := m.casStore.Publish(digestHex, serveBuf); err != nil {
+				log.L.WithError(err).Debugf("cas: publish %s failed", digestHex)
+			}
+		} else if m.chunkSpansResident(cStart, cEnd) {
+			// Edge straddler whose spans are all already inflated: complete it
+			// from the LRU (no extra inflate) and publish.
+			if full, err := m.materializeRange(cStart, cEnd); err == nil {
+				if err := m.casStore.Publish(digestHex, full); err != nil {
+					log.L.WithError(err).Debugf("cas: publish %s failed", digestHex)
+				}
+			}
+		}
+		readers = append(readers, io.NopCloser(bytes.NewReader(serveBuf)))
 	}
 
 	return ioutils.NewMultiReadCloser(readers), nil
+}
+
+// materializeRange assembles the uncompressed bytes for [lo, hi) by transiently
+// inflating each covering span (via the LRU) and copying out the overlapping
+// slice. The returned buffer is request-scoped; it is never written to the span
+// cache.
+func (m *SpanManager) materializeRange(lo, hi compression.Offset) ([]byte, error) {
+	if hi <= lo {
+		return []byte{}, nil
+	}
+	spanStart := m.zinfo.UncompressedOffsetToSpanID(lo)
+	spanEnd := m.zinfo.UncompressedOffsetToSpanID(hi - 1)
+	out := make([]byte, 0, hi-lo)
+	for sid := spanStart; sid <= spanEnd; sid++ {
+		buf, err := m.inflateSpanTransient(sid)
+		if err != nil {
+			return nil, err
+		}
+		s := m.spans[sid]
+		from := compression.Offset(0)
+		if lo > s.startUncompOffset {
+			from = lo - s.startUncompOffset
+		}
+		to := compression.Offset(len(buf))
+		if hi-s.startUncompOffset < to {
+			to = hi - s.startUncompOffset
+		}
+		if from < 0 || to > compression.Offset(len(buf)) || from > to {
+			return nil, fmt.Errorf("cas: bad slice [%d:%d] of span %d (len %d)", from, to, sid, len(buf))
+		}
+		out = append(out, buf[from:to]...)
+	}
+	return out, nil
+}
+
+// chunkSpansResident reports whether every span covering [cStart, cEnd) is
+// already present in the inflate LRU, so the chunk can be completed without any
+// additional inflate.
+func (m *SpanManager) chunkSpansResident(cStart, cEnd compression.Offset) bool {
+	spanStart := m.zinfo.UncompressedOffsetToSpanID(cStart)
+	spanEnd := m.zinfo.UncompressedOffsetToSpanID(cEnd - 1)
+	m.casInflateMu.Lock()
+	defer m.casInflateMu.Unlock()
+	for sid := spanStart; sid <= spanEnd; sid++ {
+		if _, ok := m.casInflated[sid]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// inflateSpanTransient returns the fully-inflated bytes of a span WITHOUT caching
+// them in the span cache and WITHOUT moving the span to the `uncompressed` state.
+// The compressed span is ensured-resident in the span cache (state `fetched`),
+// which stays as the durable per-layer backing. Results are memoized in a small
+// bounded LRU so straddling/adjacent chunks don't re-inflate.
+func (m *SpanManager) inflateSpanTransient(spanID compression.SpanID) ([]byte, error) {
+	m.casInflateMu.Lock()
+	if buf, ok := m.casInflated[spanID]; ok {
+		m.touchInflatedLocked(spanID)
+		m.casInflateMu.Unlock()
+		return buf, nil
+	}
+	m.casInflateMu.Unlock()
+
+	buf, err := m.readAndInflateSpan(spanID)
+	if err != nil {
+		return nil, err
+	}
+
+	m.casInflateMu.Lock()
+	if existing, ok := m.casInflated[spanID]; ok {
+		buf = existing // another goroutine won the race; use its buffer
+	} else {
+		m.casInflated[spanID] = buf
+		m.casInflateOrder = append(m.casInflateOrder, spanID)
+		m.evictInflatedLocked()
+	}
+	m.touchInflatedLocked(spanID)
+	m.casInflateMu.Unlock()
+	return buf, nil
+}
+
+// readAndInflateSpan ensures the compressed span is cached and returns its
+// inflated bytes. It leaves the span at `fetched` (compressed retained) and does
+// not write the uncompressed tier.
+func (m *SpanManager) readAndInflateSpan(spanID compression.SpanID) ([]byte, error) {
+	s := m.spans[spanID]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	switch {
+	case s.checkState(uncompressed):
+		// Uncompressed bytes already occupy the cache key (e.g. a prior flag-off
+		// read); serve them straight.
+		size := s.endUncompOffset - s.startUncompOffset
+		rc, err := m.getSpanFromCache(s.id, 0, size)
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
+		return io.ReadAll(rc)
+	case s.checkState(fetched):
+		compressedSize := s.endCompOffset - s.startCompOffset
+		rc, err := m.getSpanFromCache(s.id, 0, compressedSize)
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
+		compressedBuf, err := io.ReadAll(rc)
+		if err != nil {
+			return nil, err
+		}
+		return m.uncompressSpan(s, compressedBuf)
+	default:
+		// unrequested (requested is impossible while we hold s.mu): fetch the
+		// compressed span from the registry, cache it (state -> fetched), inflate.
+		commonmetrics.IncOperationCount(commonmetrics.SynchronousReadRegistryFetchCount, m.layerSha)
+		compressedBuf, err := m.fetchAndCacheSpan(s.id, false)
+		if err != nil {
+			return nil, err
+		}
+		return m.uncompressSpan(s, compressedBuf)
+	}
+}
+
+// touchInflatedLocked moves spanID to the most-recently-used end of the LRU
+// order. Caller holds casInflateMu.
+func (m *SpanManager) touchInflatedLocked(spanID compression.SpanID) {
+	for i, id := range m.casInflateOrder {
+		if id == spanID {
+			m.casInflateOrder = append(m.casInflateOrder[:i], m.casInflateOrder[i+1:]...)
+			break
+		}
+	}
+	m.casInflateOrder = append(m.casInflateOrder, spanID)
+}
+
+// evictInflatedLocked drops least-recently-used entries until the LRU is within
+// bounds. Caller holds casInflateMu.
+func (m *SpanManager) evictInflatedLocked() {
+	for len(m.casInflateOrder) > maxInflatedSpans {
+		old := m.casInflateOrder[0]
+		m.casInflateOrder = m.casInflateOrder[1:]
+		delete(m.casInflated, old)
+	}
 }
 
 // getSpanInfo returns spanInfo from the offsets of the requested file
