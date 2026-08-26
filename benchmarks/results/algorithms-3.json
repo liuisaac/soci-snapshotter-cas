@@ -1,0 +1,41 @@
+[
+  {
+    "algorithm": "fastcdc",
+    "base_build": 57113231,
+    "candidate_build": 57686768,
+    "base_entries": 88,
+    "candidate_entries": 88,
+    "candidate_indexed_bytes": 50855937,
+    "reusable_bytes": 50008744,
+    "reusable_fraction": 0.9833413156855216,
+    "candidate_average_chunk_bytes": 577908.375,
+    "candidate_gear_rescues": 0,
+    "candidate_forced_cuts": 0
+  },
+  {
+    "algorithm": "nseq-1m",
+    "base_build": 402363669,
+    "candidate_build": 391056347,
+    "base_entries": 48,
+    "candidate_entries": 48,
+    "candidate_indexed_bytes": 50855937,
+    "reusable_bytes": 49911321,
+    "reusable_fraction": 0.9814256494772675,
+    "candidate_average_chunk_bytes": 1059498.6875,
+    "candidate_gear_rescues": 0,
+    "candidate_forced_cuts": 0
+  },
+  {
+    "algorithm": "fixed",
+    "base_build": 33898850,
+    "candidate_build": 33357152,
+    "base_entries": 97,
+    "candidate_entries": 98,
+    "candidate_indexed_bytes": 50855937,
+    "reusable_bytes": 20447232,
+    "reusable_fraction": 0.402061847764205,
+    "candidate_average_chunk_bytes": 518938.13265306124,
+    "candidate_gear_rescues": 0,
+    "candidate_forced_cuts": 0
+  }
+]

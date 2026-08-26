@@ -1,9 +1,7 @@
-/cov
-/out
-/release
-*.db
-.vscode/
-go.work
-go.work.sum
-/benchmark/*/output/
-/benchmark/bin/
+/bin/
+*.scasidx
+*.test
+*.out
+.DS_Store
+
+.validation/

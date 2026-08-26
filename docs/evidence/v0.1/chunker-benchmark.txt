@@ -1,0 +1,9 @@
+goos: linux
+goarch: amd64
+pkg: github.com/liuisaac/soci-snapshotter-cas/semanticcas/benchmarks
+cpu: Intel(R) Xeon(R) Platinum 8272CL CPU @ 2.60GHz
+BenchmarkChunkers/nseq-1m-5         	       3	 514728255 ns/op	  65.19 MB/s	  263376 B/op	      33 allocs/op
+BenchmarkChunkers/fastcdc-5         	       3	 239381414 ns/op	 140.17 MB/s	  263232 B/op	      32 allocs/op
+BenchmarkChunkers/fixed-5           	       3	 204238050 ns/op	 164.29 MB/s	  263232 B/op	      35 allocs/op
+PASS
+ok  	github.com/liuisaac/soci-snapshotter-cas/semanticcas/benchmarks	4.069s

@@ -1,0 +1,16 @@
+goos: linux
+goarch: amd64
+pkg: github.com/liuisaac/soci-snapshotter-cas/semanticcas/pkg/chunker
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkFastCDCReferenceV01-4   	       3	  79790602 ns/op	 420.53 MB/s	  264192 B/op	      62 allocs/op
+BenchmarkFastCDCReferenceV01-4   	       3	  76995417 ns/op	 435.80 MB/s	  264192 B/op	      62 allocs/op
+BenchmarkFastCDCReferenceV01-4   	       3	  78873331 ns/op	 425.42 MB/s	  264192 B/op	      62 allocs/op
+BenchmarkFastCDCReferenceV01-4   	       3	  80773271 ns/op	 415.42 MB/s	  264192 B/op	      62 allocs/op
+BenchmarkFastCDCReferenceV01-4   	       3	  80771459 ns/op	 415.42 MB/s	  264192 B/op	      62 allocs/op
+BenchmarkFastCDCOptimized-4      	       3	  38050327 ns/op	 881.84 MB/s	    2237 B/op	      61 allocs/op
+BenchmarkFastCDCOptimized-4      	       3	  40326093 ns/op	 832.08 MB/s	  351770 B/op	      62 allocs/op
+BenchmarkFastCDCOptimized-4      	       3	  37933844 ns/op	 884.55 MB/s	  351770 B/op	      62 allocs/op
+BenchmarkFastCDCOptimized-4      	       3	  36031999 ns/op	 931.24 MB/s	  351770 B/op	      62 allocs/op
+BenchmarkFastCDCOptimized-4      	       3	  35786230 ns/op	 937.64 MB/s	    2237 B/op	      61 allocs/op
+PASS
+ok  	github.com/liuisaac/soci-snapshotter-cas/semanticcas/pkg/chunker	2.452s

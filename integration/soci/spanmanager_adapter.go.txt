@@ -1,0 +1,28 @@
+type spanBacking struct { manager *SpanManager }
+
+func (b spanBacking) ReadAt(p []byte, off int64) (int, error) {
+    rc, err := b.manager.getContentsFromSpans(
+        compression.Offset(off),
+        compression.Offset(off+int64(len(p))),
+    )
+    if err != nil { return 0, err }
+    defer rc.Close()
+    return io.ReadFull(rc, p)
+}
+
+// Mount/attach:
+overlay, err := semanticruntime.New(semanticruntime.Config{
+    Index:             semanticIndex,
+    Store:             nodeStore,
+    Namespace:         trustDomain,
+    Backing:           spanBacking{manager: m},
+    PopulateFullReads: true,
+    Publisher:         nodePublisher,
+})
+
+// After a demand-triggered span inflate:
+_, _ = overlay.ObserveAvailable(
+    context.Background(),
+    uint64(span.startUncompOffset),
+    inflatedSpanBytes,
+)

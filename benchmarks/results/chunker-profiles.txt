@@ -1,0 +1,21 @@
+goos: linux
+goarch: amd64
+pkg: github.com/liuisaac/soci-snapshotter-cas/semanticcas/pkg/chunker
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkProductionProfiles/fastcdc-256k-4         	       2	  38315230 ns/op	 875.75 MB/s	  528256 B/op	     114 allocs/op
+BenchmarkProductionProfiles/fastcdc-256k-4         	       2	  36998228 ns/op	 906.92 MB/s	    3956 B/op	     113 allocs/op
+BenchmarkProductionProfiles/fastcdc-256k-4         	       2	  38443033 ns/op	 872.84 MB/s	    3956 B/op	     113 allocs/op
+BenchmarkProductionProfiles/fastcdc-512k-4         	       2	  40681120 ns/op	 824.82 MB/s	    2324 B/op	      62 allocs/op
+BenchmarkProductionProfiles/fastcdc-512k-4         	       2	  37292908 ns/op	 899.75 MB/s	  526624 B/op	      63 allocs/op
+BenchmarkProductionProfiles/fastcdc-512k-4         	       2	  40445600 ns/op	 829.62 MB/s	  526624 B/op	      63 allocs/op
+BenchmarkProductionProfiles/fastcdc-1m-4           	       2	  36862138 ns/op	 910.27 MB/s	  525664 B/op	      33 allocs/op
+BenchmarkProductionProfiles/fastcdc-1m-4           	       2	  37535934 ns/op	 893.93 MB/s	  525664 B/op	      33 allocs/op
+BenchmarkProductionProfiles/fastcdc-1m-4           	       2	  44104036 ns/op	 760.80 MB/s	    1364 B/op	      32 allocs/op
+BenchmarkProductionProfiles/nseq-1m-4              	       2	 259497346 ns/op	 129.31 MB/s	    1460 B/op	      35 allocs/op
+BenchmarkProductionProfiles/nseq-1m-4              	       2	 277469588 ns/op	 120.93 MB/s	    1460 B/op	      35 allocs/op
+BenchmarkProductionProfiles/nseq-1m-4              	       2	 251395242 ns/op	 133.47 MB/s	    1460 B/op	      35 allocs/op
+BenchmarkProductionProfiles/fixed-512k-4           	       2	  22572719 ns/op	1486.50 MB/s	  526784 B/op	      68 allocs/op
+BenchmarkProductionProfiles/fixed-512k-4           	       2	  23830398 ns/op	1408.05 MB/s	  526784 B/op	      68 allocs/op
+BenchmarkProductionProfiles/fixed-512k-4           	       2	  21363356 ns/op	1570.65 MB/s	  526784 B/op	      68 allocs/op
+PASS
+ok  	github.com/liuisaac/soci-snapshotter-cas/semanticcas/pkg/chunker	3.710s

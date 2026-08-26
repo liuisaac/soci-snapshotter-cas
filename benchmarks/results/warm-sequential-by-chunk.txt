@@ -1,0 +1,15 @@
+goos: linux
+goarch: amd64
+pkg: github.com/liuisaac/soci-snapshotter-cas/semanticcas/benchmarks
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkWarmSequential8MiBByChunkSize/chunk-256k-4         	       3	    609560 ns/op	13761.75 MB/s	    5304 B/op	      38 allocs/op
+BenchmarkWarmSequential8MiBByChunkSize/chunk-256k-4         	       3	    523563 ns/op	16022.16 MB/s	    5304 B/op	      38 allocs/op
+BenchmarkWarmSequential8MiBByChunkSize/chunk-256k-4         	       3	    508333 ns/op	16502.18 MB/s	    5304 B/op	      38 allocs/op
+BenchmarkWarmSequential8MiBByChunkSize/chunk-512k-4         	       3	    484518 ns/op	17313.32 MB/s	    2744 B/op	      22 allocs/op
+BenchmarkWarmSequential8MiBByChunkSize/chunk-512k-4         	       3	    559831 ns/op	14984.18 MB/s	    2744 B/op	      22 allocs/op
+BenchmarkWarmSequential8MiBByChunkSize/chunk-512k-4         	       3	    457991 ns/op	18316.10 MB/s	    2744 B/op	      22 allocs/op
+BenchmarkWarmSequential8MiBByChunkSize/chunk-1024k-4        	       3	    788693 ns/op	10636.09 MB/s	    1464 B/op	      14 allocs/op
+BenchmarkWarmSequential8MiBByChunkSize/chunk-1024k-4        	       3	    389307 ns/op	21547.52 MB/s	    1464 B/op	      14 allocs/op
+BenchmarkWarmSequential8MiBByChunkSize/chunk-1024k-4        	       3	    449899 ns/op	18645.55 MB/s	    1464 B/op	      14 allocs/op
+PASS
+ok  	github.com/liuisaac/soci-snapshotter-cas/semanticcas/benchmarks	0.373s

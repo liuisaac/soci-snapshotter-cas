@@ -1,70 +1,183 @@
-# SOCI Snapshotter
+# Semantic SOCI CAS — performance release
 
-[![PkgGoDev](https://pkg.go.dev/badge/github.com/awslabs/soci-snapshotter)](https://pkg.go.dev/github.com/awslabs/soci-snapshotter)
-[![Go Report Card](https://goreportcard.com/badge/github.com/awslabs/soci-snapshotter)](https://goreportcard.com/report/github.com/awslabs/soci-snapshotter)
-[![Build](https://github.com/awslabs/soci-snapshotter/actions/workflows/build.yml/badge.svg)](https://github.com/awslabs/soci-snapshotter/actions/workflows/build.yml)
-[![Static Badge](https://img.shields.io/badge/Website-Benchmarks-blue)](https://awslabs.github.io/soci-snapshotter/dev/benchmarks/)
+A buildable semantic content-addressed cache for reusing decompressed regular-file payloads across OCI images and layers while preserving SOCI spans as the compressed network-fetch and inflation unit.
 
-SOCI Snapshotter is a [containerd](https://github.com/containerd/containerd)
-snapshotter plugin. It enables standard OCI images to be lazily loaded without
-requiring a build-time conversion step. "SOCI" is short for "Seekable OCI", and is
-pronounced "so-CHEE".
+This release is optimized around the empirically selected production profile:
 
-The standard method for launching containers starts with a setup phase during which the
-container image data is completely downloaded from a remote registry and a filesystem is assembled.
-The application is not launched until this process is complete. Using a representative suite of images,
-Harter et al [FAST '16](https://www.usenix.org/node/194431) found that image download accounts for 76%
-of container startup time, but on average only 6.4% of the fetched data is actually needed for the
-container to start doing useful work.
+```text
+file scope:          reset chunking at every regular-file boundary
+whole-file objects:  files through 1 MiB
+algorithm:           normalized FastCDC
+minimum:             128 KiB
+target:              512 KiB
+maximum:             2 MiB
+digest:              SHA-256
+```
 
-One approach for addressing this is to eliminate the need to download the entire image before launching
-the container, and to instead lazily load data on demand, and also prefetch data in the background.
+Tar headers, padding, metadata-only records, symlinks, and optionally tiny files remain sparse gaps served by the ordinary SOCI path.
 
-## Design considerations
+## Performance highlights
 
-### No image conversion
+On the retained Linux/amd64 benchmark host:
 
-> **NOTE**
-> This section describes SOCI Index Manifest v1. While the lack of an image conversion step is appealing, for production scenarios it also creates the potential for performance changes across multiple dimensions if an index is added to or removed from an existing image that is widely deployed. To address these downsides, we introduced SOCI Index Manifest v2 which does use a build-time conversion step. For more information see the [SOCI Index Manifest v2 documentation](./docs/soci-index-manifest-v2.md)
+- Optimized FastCDC: **884.55 MB/s median**, versus **420.53 MB/s** for the same-host v0.1-style loop (**2.10×**).
+- Controlled one-byte-insertion fixture: **98.334% reusable candidate bytes** with the 512 KiB profile.
+- Warm 4 KiB reads: descriptor caching reduced median latency from **5.452 µs** to **3.083 µs** (**1.77×**).
+- Sixteen adjacent missing chunks become one backing read; with configured per-call latency, measured median latency fell from **17.95 ms** to **1.47 ms** (**12.2×**).
+- Bounded asynchronous submission reduced 1 MiB foreground publication time from **891 µs** to **185 µs** (**4.8×**).
 
-Existing lazy loading snapshotters rely on a build-time conversion step, to produce a new image artifact.
-This is problematic for container developers who won't or can't modify their CI/CD pipeline, or don't
-want to manage the cost and complexity of keeping copies of images in two formats. It also creates
-problems for image signing, since the conversion step invalidates any signatures that were created against
-the original OCI image.
+See [`BENCHMARKS.md`](BENCHMARKS.md) and [`benchmarks/results`](benchmarks/results) for methodology and raw outputs.
 
-SOCI addresses these issues by loading from the original, unmodified OCI image. Instead of
-converting the image, it builds a separate index artifact (the "SOCI index"), which lives
-in the remote registry, right next to the image itself. At container launch time,
-SOCI Snapshotter queries the registry for the presence of the SOCI index using the mechanism
-developed by the [OCI Reference Types working group](https://github.com/opencontainers/wg-reference-types).
+## Implemented data path
 
-### Workload-specific load order optimization
+```text
+BUILD
 
-Another big consideration that we haven't implemented/integrated
-into SOCI is image load order based on your specific workload. See [design README](./docs/design-docs/README.md#workload-specific-load-order-optimization)
-for more details.
+compressed OCI layer
+        |
+        v
+existing inflate/tar pass
+        |
+        +------> zTOC/checkpoints
+        |
+        +------> layer.Sink
+                    |
+              regular files only
+                    |
+          whole-file or FastCDC
+                    |
+           SHA-256 sparse entries
+                    |
+              mmap-able index
 
-## Documentation
+RUNTIME
 
-- [Getting Started](docs/getting-started.md): walk through SOCI setups and features.
-- [Build](docs/build.md): how to build SOCI from source, test SOCI (and contribute).
-- [Install](docs/install.md): how to install SOCI as a systemd unit.
-- [Debug and Useful Commands](docs/debug.md): accessing logs/metrics and debugging common errors.
-- [Prefetch](docs/prefetch.md): understanding and managing prefetch artifacts (experimental).
-- [Glossary](docs/glossary.md): glossary we use in the project.
+application read
+        |
+        v
+allocation-reduced sparse plan
+        |
+        +------> warm digest -> descriptor-cached local pread
+        |
+        +------> adjacent gaps/misses -> one coalesced SOCI backing read
+                                      |
+                            complete chunks already present
+                                      |
+                       bounded asynchronous publication
+```
 
-### Integration-specific documentation
+## Main capabilities
 
-- [SOCI on Kubernetes](docs/kubernetes.md): an overview of how to use SOCI on Kubernetes in general
-- [SOCI on Amazon Elastic Kubernetes Service (EKS)](docs/eks.md): a walk through for setting up SOCI on Amazon EKS
+- File-scoped semantic chunking, so an edit to one file cannot shift boundaries in another file.
+- Whole-file objects through 1 MiB.
+- Optimized normalized FastCDC plus NSeq-1M and fixed-size controls.
+- SHA-256 in the same pass that finds boundaries.
+- Streaming `layer.Sink` for the existing SOCI inflate loop; no second inflation pass is required.
+- Sparse, checksummed, source-bound, mmap-backed index.
+- Caller-owned `LookupInto` and `PlanInto` hot paths.
+- Adjacent miss/gap coalescing.
+- No-completion-fetch population: the cache never fetches another span merely to complete an object.
+- Bounded async publication with duplicate suppression and fail-open dropping under pressure.
+- Trust-domain namespaces, atomic digest-verified publication, quotas, and LRU-2 eviction.
+- Optional LRU cache of immutable object descriptors.
+- Corruption detection with automatic fallback to stock SOCI behavior.
+- Deterministic fixture/evaluation tools and reproducible benchmarks.
 
-## Project Origin
+## Build and test
 
-There are a few different lazy loading projects in the containerd snapshotter community.  This project began as a
-fork of the popular [Stargz-snapshotter project](https://github.com/containerd/stargz-snapshotter) from
-commit 743e5e70a7fdec9cd4ab218e1d4782fbbd253803 with the intention of an upstream patch.  During development
-the changes were fundamental enough that the decision was made to create soci-snapshotter as a standalone
-project.  Soci-snapshotter builds on stargz's success and innovative ideas.  Long term, this project intends
-and hopes to join [containerd](https://github.com/containerd/containerd) as a non-core project and intends to
-follow CNCF best practices.
+```bash
+make test
+make vet
+make race
+make build
+```
+
+The binaries are written to `bin/`:
+
+```text
+scas-index
+scas-inspect
+scas-eval
+scas-read
+scas-fixture
+```
+
+## Quick usage
+
+Build an index:
+
+```bash
+./bin/scas-index \
+  -input layer.tar.gz \
+  -compression auto \
+  -output layer.scasidx
+```
+
+Inspect it:
+
+```bash
+./bin/scas-inspect -entries layer.scasidx
+```
+
+Compare related image-layer versions:
+
+```bash
+./bin/scas-eval \
+  -base image-v1-layer.tar.gz \
+  -candidate image-v2-layer.tar.gz
+```
+
+Retune the FastCDC grid on your corpus:
+
+```bash
+./bin/scas-eval \
+  -base image-v1-layer.tar \
+  -candidate image-v2-layer.tar \
+  -algorithms fastcdc \
+  -min 131072 \
+  -target 524288 \
+  -max 2097152 \
+  -whole-file-max 1048576
+```
+
+Reproduce the complete performance suite:
+
+```bash
+./scripts/run-performance-suite.sh
+```
+
+Exercise the runtime overlay with an uncompressed tar as a deterministic backing reader:
+
+```bash
+./bin/scas-read \
+  -index layer.scasidx \
+  -backing layer.tar \
+  -cache /var/lib/soci-semantic-cas \
+  -namespace registry.example/team-a \
+  -offset 1048576 \
+  -length 524288 \
+  -output result.bin
+```
+
+Production SOCI supplies equivalent backing reads through its span manager.
+
+## Packages
+
+| Package | Responsibility |
+|---|---|
+| `pkg/chunker` | Optimized FastCDC, NSeq, fixed chunking, streaming SHA-256 |
+| `pkg/layer` | Tar-aware semantic parser and one-pass build sink |
+| `pkg/index` | Checksummed binary artifact, mmap lookup, `LookupInto` |
+| `pkg/store` | Namespaced verified CAS, LRU-2, quotas, descriptor cache |
+| `pkg/runtime` | Sparse planning, warm reads, miss coalescing, async publication |
+| `pkg/digest` | SHA-256 representation and parsing |
+
+## SOCI integration
+
+The subsystem remains a standalone Go module so the semantic-CAS design can be tested independently. Concrete build/read hook templates are in [`docs/SOCI_INTEGRATION.md`](docs/SOCI_INTEGRATION.md) and [`integration/soci`](integration/soci).
+
+The feature-off invariant remains unchanged: without a semantic index/store, the existing SOCI path behaves as before.
+
+## Deployment boundary
+
+The repository and local performance suite are complete. Real SageMaker/ECR/containerd startup gains remain environment-dependent and must be measured after applying the hooks to the target SOCI fork and running representative image families on the intended nodes.

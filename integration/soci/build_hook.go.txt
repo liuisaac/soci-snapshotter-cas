@@ -1,0 +1,27 @@
+// Before the existing zTOC inflate loop:
+semanticSink := semanticlayer.NewSink(semanticlayer.Options{
+    Chunker:       chunker.DefaultConfig(),
+    TinyThreshold: 4 * chunker.KiB,
+    WholeFileMax:  1 * chunker.MiB,
+    LayerDigest:   compressedLayerDigest,
+    ZTOCDigest:    ztocDigest,
+})
+
+// For each already-produced uncompressed buffer:
+if _, err := semanticSink.Write(inflatedBytes); err != nil {
+    _ = semanticSink.CloseWithError(err)
+    return err
+}
+
+// At clean EOF:
+if err := semanticSink.Close(); err != nil {
+    return err
+}
+manifest, stats, err := semanticSink.Result()
+if err != nil {
+    return err
+}
+if err := semanticindex.WriteFile(indexPath, manifest); err != nil {
+    return err
+}
+_ = stats // export metrics

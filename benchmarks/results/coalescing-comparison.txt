@@ -1,0 +1,18 @@
+goos: linux
+goarch: amd64
+pkg: github.com/liuisaac/soci-snapshotter-cas/semanticcas/benchmarks
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkColdMissReadCoalescingComparison/memory/legacy-16-reads-4         	       3	    337295 ns/op	24870.22 MB/s	       0 B/op	       0 allocs/op
+BenchmarkColdMissReadCoalescingComparison/memory/legacy-16-reads-4         	       3	    239408 ns/op	35038.96 MB/s	       0 B/op	       0 allocs/op
+BenchmarkColdMissReadCoalescingComparison/memory/legacy-16-reads-4         	       3	    275723 ns/op	30424.08 MB/s	       0 B/op	       0 allocs/op
+BenchmarkColdMissReadCoalescingComparison/memory/coalesced-1-read-4        	       3	    356014 ns/op	23562.60 MB/s	    4016 B/op	      14 allocs/op
+BenchmarkColdMissReadCoalescingComparison/memory/coalesced-1-read-4        	       3	    300977 ns/op	27871.23 MB/s	    4016 B/op	      14 allocs/op
+BenchmarkColdMissReadCoalescingComparison/memory/coalesced-1-read-4        	       3	    309227 ns/op	27127.70 MB/s	    4016 B/op	      14 allocs/op
+BenchmarkColdMissReadCoalescingComparison/100us-per-read/legacy-16-reads-4 	       3	  17248263 ns/op	 486.35 MB/s	      32 B/op	       0 allocs/op
+BenchmarkColdMissReadCoalescingComparison/100us-per-read/legacy-16-reads-4 	       3	  17952322 ns/op	 467.27 MB/s	      32 B/op	       0 allocs/op
+BenchmarkColdMissReadCoalescingComparison/100us-per-read/legacy-16-reads-4 	       3	  18158197 ns/op	 461.97 MB/s	      26 B/op	       0 allocs/op
+BenchmarkColdMissReadCoalescingComparison/100us-per-read/coalesced-1-read-4         	       3	   1520694 ns/op	5516.30 MB/s	    4042 B/op	      15 allocs/op
+BenchmarkColdMissReadCoalescingComparison/100us-per-read/coalesced-1-read-4         	       3	   1399244 ns/op	5995.10 MB/s	    4042 B/op	      15 allocs/op
+BenchmarkColdMissReadCoalescingComparison/100us-per-read/coalesced-1-read-4         	       3	   1472780 ns/op	5695.76 MB/s	    4042 B/op	      15 allocs/op
+PASS
+ok  	github.com/liuisaac/soci-snapshotter-cas/semanticcas/benchmarks	0.330s

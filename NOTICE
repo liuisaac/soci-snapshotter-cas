@@ -1,0 +1,6 @@
+Semantic SOCI CAS
+Copyright 2026 contributors
+
+This product includes concepts and interoperability work related to the
+awslabs/soci-snapshotter project and research on FastCDC and sequence-based
+content-defined chunking. See docs/REFERENCES.md for source attribution.

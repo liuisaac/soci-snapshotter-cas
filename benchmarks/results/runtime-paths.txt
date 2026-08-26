@@ -1,0 +1,21 @@
+goos: linux
+goarch: amd64
+pkg: github.com/liuisaac/soci-snapshotter-cas/semanticcas/benchmarks
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkWarmRead4KiB/open-per-read-4         	       5	      9218 ns/op	 444.35 MB/s	    1475 B/op	      10 allocs/op
+BenchmarkWarmRead4KiB/open-per-read-4         	       5	      5452 ns/op	 751.26 MB/s	    1475 B/op	      10 allocs/op
+BenchmarkWarmRead4KiB/open-per-read-4         	       5	      4907 ns/op	 834.66 MB/s	    1475 B/op	      10 allocs/op
+BenchmarkWarmRead4KiB/descriptor-cache-4      	       5	      3083 ns/op	1328.75 MB/s	    1147 B/op	       7 allocs/op
+BenchmarkWarmRead4KiB/descriptor-cache-4      	       5	      3047 ns/op	1344.45 MB/s	    1147 B/op	       7 allocs/op
+BenchmarkWarmRead4KiB/descriptor-cache-4      	       5	      3099 ns/op	1321.89 MB/s	    1147 B/op	       7 allocs/op
+BenchmarkColdReadCoalescing8MiB-4             	       5	   8331554 ns/op	1006.85 MB/s	10078331 B/op	      43 allocs/op
+BenchmarkColdReadCoalescing8MiB-4             	       5	   4430298 ns/op	1893.46 MB/s	10076598 B/op	      42 allocs/op
+BenchmarkColdReadCoalescing8MiB-4             	       5	   4668989 ns/op	1796.66 MB/s	10076598 B/op	      42 allocs/op
+BenchmarkPublication1MiB/synchronous-4        	       5	    881975 ns/op	   42691 B/op	      81 allocs/op
+BenchmarkPublication1MiB/synchronous-4        	       5	   1067929 ns/op	   42755 B/op	      81 allocs/op
+BenchmarkPublication1MiB/synchronous-4        	       5	    891000 ns/op	   42752 B/op	      81 allocs/op
+BenchmarkPublication1MiB/async-submit-4       	       5	    277282 ns/op	 1065443 B/op	      32 allocs/op
+BenchmarkPublication1MiB/async-submit-4       	       5	     40581 ns/op	 1049955 B/op	      12 allocs/op
+BenchmarkPublication1MiB/async-submit-4       	       5	    185037 ns/op	 1064534 B/op	      25 allocs/op
+PASS
+ok  	github.com/liuisaac/soci-snapshotter-cas/semanticcas/benchmarks	0.259s

@@ -1,0 +1,13 @@
+semantic-soci-cas 0.2.0-performance final validation
+Date: 2026-08-25
+
+Passed:
+  go test ./...
+  go vet ./...
+  go test -race ./pkg/store ./pkg/runtime ./pkg/index
+  go test -race ./pkg/chunker
+  make clean build
+  scas-fixture + scas-eval smoke test
+  git diff --check
+
+The retained raw benchmark outputs are listed in benchmarks/results/README.md.

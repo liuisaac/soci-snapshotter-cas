@@ -1,0 +1,69 @@
+{
+  "selected": {
+    "algorithm": "fastcdc",
+    "min_bytes": 131072,
+    "target_bytes": 524288,
+    "max_bytes": 2097152,
+    "whole_file_max_bytes": 1048576
+  },
+  "algorithm_comparison": {
+    "fastcdc": {
+      "runs": 3,
+      "candidate_build_ns_median": 55888052,
+      "reusable_fraction_median": 0.9833413156855216,
+      "reusable_bytes_median": 50008744,
+      "average_chunk_bytes_median": 577908.375,
+      "entries_median": 88
+    },
+    "nseq-1m": {
+      "runs": 3,
+      "candidate_build_ns_median": 391916775,
+      "reusable_fraction_median": 0.9814256494772675,
+      "reusable_bytes_median": 49911321,
+      "average_chunk_bytes_median": 1059498.6875,
+      "entries_median": 48
+    },
+    "fixed": {
+      "runs": 3,
+      "candidate_build_ns_median": 33793130,
+      "reusable_fraction_median": 0.402061847764205,
+      "reusable_bytes_median": 20447232,
+      "average_chunk_bytes_median": 518938.13265306124,
+      "entries_median": 98
+    }
+  },
+  "fastcdc_target_grid": {
+    "262144": {
+      "runs": 3,
+      "candidate_build_ns_median": 55658026,
+      "reusable_fraction_median": 0.9896354873964863,
+      "reusable_bytes_median": 50328840,
+      "average_chunk_bytes_median": 288954.1875,
+      "entries_median": 176
+    },
+    "524288": {
+      "runs": 3,
+      "candidate_build_ns_median": 57028244,
+      "reusable_fraction_median": 0.9833413156855216,
+      "reusable_bytes_median": 50008744,
+      "average_chunk_bytes_median": 577908.375,
+      "entries_median": 88
+    },
+    "1048576": {
+      "runs": 3,
+      "candidate_build_ns_median": 57121454,
+      "reusable_fraction_median": 0.9777027016531029,
+      "reusable_bytes_median": 49721987,
+      "average_chunk_bytes_median": 1182696.2093023255,
+      "entries_median": 43
+    },
+    "2097152": {
+      "runs": 3,
+      "candidate_build_ns_median": 64412764,
+      "reusable_fraction_median": 0.9208016165349584,
+      "reusable_bytes_median": 46828229,
+      "average_chunk_bytes_median": 2311633.5,
+      "entries_median": 22
+    }
+  }
+}
