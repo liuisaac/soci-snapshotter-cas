@@ -55,6 +55,9 @@ type SpanManager struct {
 	layerSha                          digest.Digest
 	maxSpanVerificationFailureRetries int
 	closeOnce                         sync.Once
+	// cas is the optional content-addressed chunk cache attachment (cas.go).
+	// nil means the stock span path is used for everything.
+	cas *casAttachment
 }
 
 type spanInfo struct {
@@ -170,6 +173,11 @@ func (m *SpanManager) FetchSingleSpan(spanID compression.SpanID) error {
 	if !s.checkState(unrequested) {
 		return nil
 	}
+	// With a chunk index attached, a span whose chunks are all resident in
+	// the node-global store needs no registry fetch at all.
+	if c := m.cas; c != nil && m.markChunkedIfResident(c, s) {
+		return nil
+	}
 
 	_, err := m.fetchAndCacheSpan(spanID, false)
 	return err
@@ -184,22 +192,28 @@ func (m *SpanManager) ResolveSpan(spanID compression.SpanID) error {
 
 	s := m.spans[spanID]
 
-	if s.checkState(uncompressed) {
+	if s.checkState(uncompressed) || s.checkState(chunked) {
 		return nil
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.checkState(uncompressed) {
+	if s.checkState(uncompressed) || s.checkState(chunked) {
+		s.mu.Unlock()
+		return nil
+	}
+	if c := m.cas; c != nil && s.checkState(unrequested) && m.markChunkedIfResident(c, s) {
+		s.mu.Unlock()
 		return nil
 	}
 
 	_, err := m.fetchAndCacheSpan(spanID, true) // true = uncompress
+	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
-
+	if c := m.cas; c != nil {
+		m.schedulePublish(c, s.startUncompOffset, s.endUncompOffset)
+	}
 	return nil
 }
 
@@ -216,8 +230,18 @@ func (m *SpanManager) resolveSpan(spanID compression.SpanID) error {
 }
 
 // GetContents returns a reader for the requested contents. The contents may be
-// across multiple spans.
+// across multiple spans. With a chunk index attached, resident chunks are
+// served from the content-addressed store and only the rest goes to spans.
 func (m *SpanManager) GetContents(startUncompOffset, endUncompOffset compression.Offset) (io.ReadCloser, error) {
+	if c := m.cas; c != nil {
+		return m.getContentsCAS(c, startUncompOffset, endUncompOffset)
+	}
+	return m.getContentsFromSpans(startUncompOffset, endUncompOffset)
+}
+
+// getContentsFromSpans is the span path: one goroutine per span covering the
+// range, results concatenated.
+func (m *SpanManager) getContentsFromSpans(startUncompOffset, endUncompOffset compression.Offset) (io.ReadCloser, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	si := m.getSpanInfo(startUncompOffset, endUncompOffset)
@@ -295,7 +319,12 @@ func (m *SpanManager) getSpanContent(spanID compression.SpanID, offsetStart, off
 
 	// return from cache directly if cached and uncompressed
 	if s.checkState(uncompressed) {
-		return m.getSpanFromCache(s.id, offsetStart, size)
+		rc, err := m.getSpanFromCache(s.id, offsetStart, size)
+		if err == nil || m.cas == nil {
+			return rc, err
+		}
+		// The span may have been released to the chunk store between the
+		// state check and the open; re-examine under the lock.
 	}
 
 	s.mu.Lock()
@@ -303,6 +332,21 @@ func (m *SpanManager) getSpanContent(spanID compression.SpanID, offsetStart, off
 	// check again after acquiring lock
 	if s.checkState(uncompressed) {
 		return m.getSpanFromCache(s.id, offsetStart, size)
+	}
+
+	// every byte of the span lives in resident chunks
+	if s.checkState(chunked) {
+		if c := m.cas; c != nil {
+			rc, err := m.readChunkedSpan(c, s, offsetStart, size)
+			if err == nil {
+				return rc, nil
+			}
+			log.L.WithError(err).Warnf("cas: refetching span %d", s.id)
+		}
+		// a chunk is missing or the attachment is gone: fetch like a cold span
+		if err := s.setState(unrequested); err != nil {
+			return nil, err
+		}
 	}
 
 	// if cached but not uncompressed, uncompress and cache the span content
@@ -495,6 +539,7 @@ func (m *SpanManager) verifySpanContents(compressedData []byte, spanID compressi
 func (m *SpanManager) Close() {
 	m.closeOnce.Do(func() {
 		log.L.Debug("Spancache finalizer called. Cleaning up spancache")
+		m.closeCAS()
 		if m.zinfo != nil {
 			m.zinfo.Close()
 		}

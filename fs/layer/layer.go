@@ -52,6 +52,7 @@ import (
 	"time"
 
 	"github.com/awslabs/soci-snapshotter/cache"
+	"github.com/awslabs/soci-snapshotter/cas"
 	"github.com/awslabs/soci-snapshotter/config"
 
 	backgroundfetcher "github.com/awslabs/soci-snapshotter/fs/backgroundfetcher"
@@ -136,6 +137,11 @@ type Resolver struct {
 	overlayOpaqueType OverlayOpaqueType
 	bgFetcher         *backgroundfetcher.BackgroundFetcher
 	prefetchSemaphore *semaphore.Weighted
+
+	// casStore and casPublisher are the node-global content-addressed chunk
+	// cache shared by every layer. nil when [cas] enable = false.
+	casStore     *cas.Store
+	casPublisher *cas.Publisher
 }
 
 // NewResolver returns a new layer resolver.
@@ -177,6 +183,27 @@ func NewResolver(root string, cfg config.FSConfig, resolveHandlers map[string]re
 		prefetchSem = semaphore.NewWeighted(cfg.PrefetchConfig.MaxConcurrency)
 	}
 
+	var (
+		casStore     *cas.Store
+		casPublisher *cas.Publisher
+	)
+	if cfg.CASConfig.Enable {
+		var err error
+		casStore, err = cas.OpenStore(cas.StoreConfig{
+			Root:              filepath.Join(root, "cas"),
+			MaxBytes:          cfg.CASConfig.MaxBytes,
+			LowWatermarkBytes: cfg.CASConfig.LowWatermarkBytes,
+			OnEvict: func(size int64) {
+				commonmetrics.AddBytesCount(commonmetrics.CASStoreEvictedBytes, digest.Digest(""), size)
+			},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to open content-addressed chunk store: %w", err)
+		}
+		casPublisher = cas.NewPublisher(casStore, cfg.CASConfig.PublishWorkers, cfg.CASConfig.PublishQueueBytes)
+		logrus.WithField("root", filepath.Join(root, "cas")).WithField("max_bytes", cfg.CASConfig.MaxBytes).Info("content-addressed chunk cache enabled")
+	}
+
 	return &Resolver{
 		rootDir:           root,
 		resolver:          remote.NewResolver(cfg.BlobConfig, resolveHandlers),
@@ -189,7 +216,21 @@ func NewResolver(root string, cfg config.FSConfig, resolveHandlers map[string]re
 		overlayOpaqueType: overlayOpaqueType,
 		bgFetcher:         bgFetcher,
 		prefetchSemaphore: prefetchSem,
+		casStore:          casStore,
+		casPublisher:      casPublisher,
 	}, nil
+}
+
+// Close releases node-global resources held by the resolver (the chunk
+// cache publisher and store). Layers must be closed first.
+func (r *Resolver) Close() error {
+	if r.casPublisher != nil {
+		r.casPublisher.Close()
+	}
+	if r.casStore != nil {
+		return r.casStore.Close()
+	}
+	return nil
 }
 
 func newCache(root string, cacheType string, cfg config.FSConfig) (cache.BlobCache, error) {
@@ -247,8 +288,10 @@ func (r *Resolver) Evict(name string) {
 }
 
 // Resolve resolves a layer based on the passed layer blob information.
-// prefetchDesc is optional - if provided, it will be used for prefetching spans
-func (r *Resolver) Resolve(ctx context.Context, hosts []docker.RegistryHost, refspec reference.Spec, desc, sociDesc ocispec.Descriptor, opCounter *FuseOperationCounter, disableVerification bool, prefetchDesc *ocispec.Descriptor, metadataOpts ...metadata.Option) (_ Layer, retErr error) {
+// prefetchDesc is optional - if provided, it will be used for prefetching spans.
+// chunkIndexDesc is optional - if provided and the chunk cache is enabled, the
+// layer's reads are served from the content-addressed store where possible.
+func (r *Resolver) Resolve(ctx context.Context, hosts []docker.RegistryHost, refspec reference.Spec, desc, sociDesc ocispec.Descriptor, opCounter *FuseOperationCounter, disableVerification bool, prefetchDesc, chunkIndexDesc *ocispec.Descriptor, metadataOpts ...metadata.Option) (_ Layer, retErr error) {
 	name := refspec.String() + "/" + desc.Digest.String()
 
 	// Wait if resolving this layer is already running. The result
@@ -373,6 +416,18 @@ func (r *Resolver) Resolve(ctx context.Context, hosts []docker.RegistryHost, ref
 	spanManager, err := spanmanager.New(ztoc, sr, spanCache, r.config.BlobConfig.MaxSpanVerificationRetries, desc.Digest, cache.Direct())
 	if err != nil {
 		return nil, fmt.Errorf("error creating span manager: %w", err)
+	}
+	defer func() {
+		if retErr != nil {
+			spanManager.Close()
+		}
+	}()
+	// Best effort: any problem with the chunk index leaves the layer on the
+	// stock span path.
+	if r.casStore != nil && chunkIndexDesc != nil {
+		if err := r.attachChunkIndex(ctx, spanManager, desc, sociDesc, *chunkIndexDesc, name); err != nil {
+			log.G(ctx).WithError(err).Warnf("chunk index unusable for layer %s; using span path", desc.Digest)
+		}
 	}
 	var bgLayerResolver backgroundfetcher.Resolver
 	if r.bgFetcher != nil {
@@ -635,6 +690,60 @@ func (r *Resolver) executePrefetch(ctx context.Context, spanManager *spanmanager
 	close(spanChan)
 
 	wg.Wait()
+	return nil
+}
+
+// attachChunkIndex fetches the chunk index blob, validates that it was built
+// for exactly this layer and zTOC, mmaps it and attaches it to the span
+// manager. The blob is copied to a file (mmap needs one) that is unlinked
+// right away; the mapping keeps it alive and it costs no Go heap.
+func (r *Resolver) attachChunkIndex(ctx context.Context, sm *spanmanager.SpanManager, layerDesc, ztocDesc, chunkDesc ocispec.Descriptor, layerKey string) error {
+	if ld := chunkDesc.Annotations[soci.IndexAnnotationImageLayerDigest]; ld != "" && ld != layerDesc.Digest.String() {
+		return fmt.Errorf("%w: descriptor is for layer %s", cas.ErrIndexMismatch, ld)
+	}
+	if zd := chunkDesc.Annotations[soci.IndexAnnotationZtocDigest]; zd != "" && zd != ztocDesc.Digest.String() {
+		return fmt.Errorf("%w: descriptor is for ztoc %s, layer uses %s", cas.ErrIndexMismatch, zd, ztocDesc.Digest)
+	}
+	rc, err := r.artifactStore.Fetch(ctx, chunkDesc)
+	if err != nil {
+		return fmt.Errorf("fetch chunk index %s: %w", chunkDesc.Digest, err)
+	}
+	defer rc.Close()
+	dir := filepath.Join(r.rootDir, "cas", "index")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "chunk-index-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := io.Copy(tmp, rc); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	ix, err := cas.OpenFile(tmpName)
+	if err != nil {
+		return err
+	}
+	if ix.LayerDigest() != layerDesc.Digest || ix.ZtocDigest() != ztocDesc.Digest {
+		ix.Close()
+		return fmt.Errorf("%w: index bound to layer %s / ztoc %s", cas.ErrIndexMismatch, ix.LayerDigest(), ix.ZtocDigest())
+	}
+	start := time.Now()
+	if err := sm.AttachCAS(ix, r.casStore, r.casPublisher, layerKey); err != nil {
+		ix.Close()
+		return err
+	}
+	log.G(ctx).WithFields(logrus.Fields{
+		"layer":  layerDesc.Digest,
+		"chunks": ix.NumChunks(),
+		"took":   time.Since(start),
+	}).Debug("attached chunk index")
 	return nil
 }
 

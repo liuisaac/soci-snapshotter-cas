@@ -166,6 +166,34 @@ const (
 	// per zTOC-indexed layer) with no cross-image bound, so a high value here
 	// under parallel pulls indicates registry/connection contention.
 	ZtocFetch = "ztoc_fetch"
+
+	// Content-addressed chunk cache (CAS) metrics. See docs/design-docs/chunk-cache.
+	//
+	// CASBytesHit / CASBytesMiss are bytes of file reads served from resident
+	// chunks versus bytes that had to go through the span path.
+	CASBytesHit  = "cas_bytes_hit"
+	CASBytesMiss = "cas_bytes_miss"
+	// CASFallbackCount counts reads whose range was not covered by the chunk
+	// index (tar headers, sparse gaps) and used the span path unchanged.
+	CASFallbackCount = "cas_fallback_count"
+	// CASChunkPublishCount counts chunks handed to the publisher; Dropped
+	// counts chunks not cached because the publish queue was full; Deferred
+	// counts chunks that straddle a span whose neighbour is not local yet.
+	CASChunkPublishCount  = "cas_chunk_publish_count"
+	CASChunkDroppedCount  = "cas_chunk_dropped_count"
+	CASChunkDeferredCount = "cas_chunk_deferred_count"
+	// CASChunkCorruptCount counts resident chunks that failed to open or read
+	// and were dropped from the store.
+	CASChunkCorruptCount = "cas_chunk_corrupt_count"
+	// CASSpanReleasedCount counts spans whose per-layer cached copy was
+	// deleted because every byte of it is represented by resident chunks.
+	CASSpanReleasedCount = "cas_span_released_count"
+	// CASBackgroundFetchSkippedCount counts background span fetches skipped
+	// because the span's chunks were already resident (registry bytes avoided).
+	CASBackgroundFetchSkippedCount = "cas_background_fetch_skipped_count"
+	// CASStoreEvictedBytes is the number of retained chunk bytes evicted by
+	// the byte cap, daemon-wide.
+	CASStoreEvictedBytes = "cas_store_evicted_bytes"
 )
 
 var (

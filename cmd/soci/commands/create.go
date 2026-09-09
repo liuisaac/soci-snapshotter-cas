@@ -40,6 +40,7 @@ const (
 	minLayerSizeFlag       = "min-layer-size"
 	optimizationFlag       = "optimizations"
 	forceRecreateZtocsFlag = "force"
+	chunkIndexFlag         = "chunk-index"
 )
 
 var createZtocFlags = []cli.Flag{
@@ -62,6 +63,11 @@ var createZtocFlags = []cli.Flag{
 		Usage:   "Force recreate zTOCs for layers even if they already exist. Defaults to false.",
 		Value:   false,
 		Aliases: []string{"f"},
+	},
+	&cli.BoolFlag{
+		Name:  chunkIndexFlag,
+		Usage: "Also build a chunk index per layer for the content-addressed chunk cache (snapshotter config [cas] enable = true). Defaults to false.",
+		Value: false,
 	},
 }
 
@@ -131,6 +137,7 @@ var CreateCommand = &cli.Command{
 			soci.WithOptimizations(optimizations),
 			soci.WithArtifactsDb(artifactsDb),
 			soci.WithForceRecreateZtocs(forceRecreateZtocs),
+			soci.WithChunkIndex(cmd.Bool(chunkIndexFlag)),
 		}
 
 		allPrefetchFiles, err := internal.ParsePrefetchFiles(cmd)

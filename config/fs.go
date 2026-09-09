@@ -68,6 +68,38 @@ type FSConfig struct {
 	ContentStoreConfig `toml:"content_store"`
 
 	PrefetchConfig `toml:"prefetch"`
+
+	CASConfig `toml:"cas"`
+}
+
+// CASConfig configures the content-addressed chunk cache: a node-global,
+// on-disk store of uncompressed file-payload chunks shared across layers and
+// images. See docs/design-docs/chunk-cache/README.md.
+type CASConfig struct {
+	// Enable turns the chunk cache on. Off, no code path changes. On, layers
+	// whose SOCI index carries a chunk index (built with `soci create
+	// --chunk-index`) serve reads from resident chunks before touching spans.
+	Enable bool `toml:"enable"`
+
+	// MaxBytes is the hard cap on bytes kept in the store. 0 means chunks are
+	// deleted as soon as no mounted layer references them, which is exactly
+	// the lifecycle of today's per-layer span cache, plus deduplication
+	// across concurrently mounted layers. A positive value retains
+	// unreferenced chunks (for warm starts of related images) until the cap
+	// is hit; eviction is then synchronous and deterministic. There is no
+	// time-based expiry.
+	MaxBytes int64 `toml:"max_bytes"`
+
+	// LowWatermarkBytes is the size the store is reduced to when MaxBytes is
+	// exceeded. 0 means 90 % of MaxBytes.
+	LowWatermarkBytes int64 `toml:"low_watermark_bytes"`
+
+	// PublishWorkers is the number of goroutines writing chunks to disk.
+	PublishWorkers int `toml:"publish_workers"`
+
+	// PublishQueueBytes bounds the bytes waiting to be written. When the
+	// queue is full a chunk is simply not cached this time.
+	PublishQueueBytes int64 `toml:"publish_queue_bytes"`
 }
 
 // PrefetchConfig configures the prefetch feature for downloading specified files
@@ -234,7 +266,7 @@ func parseFSConfig(cfg *Config) error {
 	}
 
 	// Parse nested fs configs
-	parsers := []configParser{parseFuseConfig, parseBackgroundFetchConfig, parseRetryableHTTPClientConfig, parseBlobConfig, parseContentStoreConfig}
+	parsers := []configParser{parseFuseConfig, parseBackgroundFetchConfig, parseRetryableHTTPClientConfig, parseBlobConfig, parseContentStoreConfig, parseCASConfig}
 	for _, p := range parsers {
 		if err := p(cfg); err != nil {
 			return err
@@ -341,6 +373,23 @@ func parseContentStoreConfig(cfg *Config) error {
 		cfg.ContentStoreConfig.ContainerdAddress = defaults.DefaultAddress
 	} else {
 		cfg.ContentStoreConfig.ContainerdAddress = TrimSocketAddress(cfg.ContentStoreConfig.ContainerdAddress)
+	}
+	return nil
+}
+
+func parseCASConfig(cfg *Config) error {
+	c := &cfg.FSConfig.CASConfig
+	if c.MaxBytes < 0 || c.LowWatermarkBytes < 0 || c.PublishQueueBytes < 0 {
+		return fmt.Errorf("cas: sizes must not be negative")
+	}
+	if c.LowWatermarkBytes > c.MaxBytes {
+		return fmt.Errorf("cas: low_watermark_bytes (%d) must not exceed max_bytes (%d)", c.LowWatermarkBytes, c.MaxBytes)
+	}
+	if c.PublishWorkers == 0 {
+		c.PublishWorkers = defaultCASPublishWorkers
+	}
+	if c.PublishQueueBytes == 0 {
+		c.PublishQueueBytes = defaultCASPublishQueueBytes
 	}
 	return nil
 }

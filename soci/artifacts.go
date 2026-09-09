@@ -83,6 +83,9 @@ var (
 	ArtifactEntryTypeLayer ArtifactEntryType = "soci_layer"
 	// ArtifactEntryTypePrefetch indicates that an ArtifactEntry is a SOCI prefetch artifact
 	ArtifactEntryTypePrefetch ArtifactEntryType = "soci_prefetch"
+	// ArtifactEntryTypeChunkIndex indicates that an ArtifactEntry is a chunk index
+	// for the content-addressed chunk cache
+	ArtifactEntryTypeChunkIndex ArtifactEntryType = "soci_chunk_index"
 
 	db   *ArtifactsDb
 	once sync.Once

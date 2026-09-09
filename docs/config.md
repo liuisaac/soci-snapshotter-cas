@@ -90,6 +90,14 @@ This set of variables must be at the top of your TOML file due to not belonging 
 - `enable` (bool) — Enables the prefetch feature for downloading specified files before marking a layer download as complete. Default: false.
 - `max_concurrency` (int) — Maximum number of layers that can perform prefetch operations concurrently at the snapshotter level. `0` means no limit. Default: 0.
 
+### [cas]
+Content-addressed chunk cache: a node-global, on-disk store of uncompressed file-payload chunks shared across layers and images. Requires images indexed with `soci create --chunk-index`. See [the design doc](design-docs/chunk-cache/README.md).
+- `enable` (bool) — Enables the chunk cache. When off, nothing changes. Default: false.
+- `max_bytes` (int) — Hard cap on bytes kept in the store. `0` deletes chunks as soon as no mounted layer references them (today's lifecycle, plus deduplication across mounted layers). A positive value retains unreferenced chunks for warm starts of related images until the cap is hit; eviction is synchronous, deterministic (least-shared, oldest-released first) and never time-based. Default: 0.
+- `low_watermark_bytes` (int) — Size the store is reduced to when `max_bytes` is exceeded. `0` means 90 % of `max_bytes`. Default: 0.
+- `publish_workers` (int) — Goroutines writing chunks to disk. Default: 2.
+- `publish_queue_bytes` (int) — Bound on bytes waiting to be written; when full, chunks are not cached this time. Default: 134217728.
+
 ## config/resolver.go
 
 ### [resolver]

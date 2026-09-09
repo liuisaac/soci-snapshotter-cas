@@ -432,6 +432,23 @@ func (c *sociContext) findPrefetchArtifact(layerDigest string) *ocispec.Descript
 	return nil
 }
 
+// findChunkIndexArtifact returns the chunk index descriptor for a layer, if the
+// SOCI index carries one (built with `soci create --chunk-index`).
+func (c *sociContext) findChunkIndexArtifact(layerDigest string) *ocispec.Descriptor {
+	if c.sociIndex == nil {
+		return nil
+	}
+	for _, desc := range c.sociIndex.Blobs {
+		if desc.MediaType == soci.SociChunkIndexMediaType {
+			if ociDigest, ok := desc.Annotations[soci.IndexAnnotationImageLayerDigest]; ok && ociDigest == layerDigest {
+				d := desc
+				return &d
+			}
+		}
+	}
+	return nil
+}
+
 type filesystem struct {
 	ctx                         context.Context
 	resolver                    *layer.Resolver
@@ -1084,8 +1101,9 @@ func (fs *filesystem) Mount(ctx context.Context, mountpoint string, labels map[s
 			}
 
 			prefetchDesc := c.findPrefetchArtifact(s.Target.Digest.String())
+			chunkIndexDesc := c.findChunkIndexArtifact(s.Target.Digest.String())
 
-			l, err := fs.resolver.Resolve(ctx, s.Hosts, s.Name, s.Target, sociDesc, c.fuseOperationCounter, fs.disableVerification, prefetchDesc)
+			l, err := fs.resolver.Resolve(ctx, s.Hosts, s.Name, s.Target, sociDesc, c.fuseOperationCounter, fs.disableVerification, prefetchDesc, chunkIndexDesc)
 			if err == nil {
 				resultChan <- l
 				return
@@ -1131,8 +1149,9 @@ func (fs *filesystem) Mount(ctx context.Context, mountpoint string, labels map[s
 			ctx = namespaces.WithNamespace(ctx, ns)
 
 			prefetchDesc := c.findPrefetchArtifact(desc.Digest.String())
+			chunkIndexDesc := c.findChunkIndexArtifact(desc.Digest.String())
 
-			l, err := fs.resolver.Resolve(ctx, preResolve.Hosts, preResolve.Name, desc, sociDesc, c.fuseOperationCounter, fs.disableVerification, prefetchDesc)
+			l, err := fs.resolver.Resolve(ctx, preResolve.Hosts, preResolve.Name, desc, sociDesc, c.fuseOperationCounter, fs.disableVerification, prefetchDesc, chunkIndexDesc)
 			if err != nil {
 				log.G(ctx).WithError(err).Debug("failed to pre-resolve")
 				return imgNameAndDigest

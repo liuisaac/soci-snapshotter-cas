@@ -99,6 +99,17 @@ const (
 	// 0 means no limit
 	defaultPrefetchMaxConcurrency = 0
 
+	// defaultCASEnable is the default value for whether the content-addressed
+	// chunk cache is enabled.
+	defaultCASEnable = false
+	// defaultCASMaxBytes is the default retained-tier cap of the chunk cache.
+	// 0 keeps today's lifecycle: nothing survives its last referencing layer.
+	defaultCASMaxBytes = 0
+	// defaultCASPublishWorkers is the number of goroutines writing chunks.
+	defaultCASPublishWorkers = 2
+	// defaultCASPublishQueueBytes bounds bytes waiting to be written.
+	defaultCASPublishQueueBytes = 128 << 20
+
 	defaultValidIntervalSec = 60
 
 	defaultFetchTimeoutSec = 300
