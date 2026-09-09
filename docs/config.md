@@ -90,6 +90,17 @@ This set of variables must be at the top of your TOML file due to not belonging 
 - `enable` (bool) — Enables the prefetch feature for downloading specified files before marking a layer download as complete. Default: false.
 - `max_concurrency` (int) — Maximum number of layers that can perform prefetch operations concurrently at the snapshotter level. `0` means no limit. Default: 0.
 
+### [cas]
+Content-addressed chunk cache: a node-global, on-disk store of uncompressed file-payload chunks shared across layers and images, with block-granular registry fetches. Requires images indexed with `soci create --chunk-index`. See [the design doc](design-docs/chunk-cache/README.md).
+- `enable` (bool) — Enables the chunk cache. When off, nothing changes. Default: false.
+- `retention` (string) — When chunks stop being kept. `"mount"`: deleted as soon as no mounted layer references them (today's span-cache lifecycle, plus deduplication across concurrently mounted layers). `"snapshot"`: kept while any snapshot on the node references a layer that references them, deleted when containerd removes the last such snapshot (the boundary kubelet image GC drives); requires `max_bytes`. Never by time. Default: "mount".
+- `max_bytes` (int) — Cap on the retained tier (chunks referenced only by unmounted snapshots). Pinned chunks, referenced by mounted layers, are bounded by what is mounted and never count against it. Crossing the cap evicts synchronously, least-shared and oldest-released first, down to `low_watermark_bytes`. Required for `retention = "snapshot"`. Default: 0.
+- `low_watermark_bytes` (int) — Size the retained tier is reduced to when `max_bytes` is exceeded. `0` means 90 % of `max_bytes`. Default: 0.
+- `namespace_scoped` (bool) — One store per containerd namespace, so chunks are never shared or observable across namespaces. Default: false.
+- `publish_workers` (int) — Goroutines writing chunks to disk. Default: 2.
+- `publish_queue_bytes` (int) — Bound on bytes waiting to be written (Go heap); when full, chunks are not cached this time. Default: 33554432.
+- `max_open_files` (int) — Descriptor cache over chunk files. Default: 128.
+
 ## config/resolver.go
 
 ### [resolver]

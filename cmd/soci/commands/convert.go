@@ -277,6 +277,7 @@ func parseBuilderOptions(cmd *cli.Command) ([]soci.BuilderOption, error) {
 		soci.WithBuildToolIdentifier(buildToolIdentifier),
 		soci.WithOptimizations(optimizations),
 		soci.WithForceRecreateZtocs(cmd.Bool(forceRecreateZtocsFlag)),
+		soci.WithChunkIndex(cmd.Bool(chunkIndexFlag)),
 	}
 
 	allPrefetchFiles, err := internal.ParsePrefetchFiles(cmd)

@@ -1,0 +1,118 @@
+
+### library/python:3.12.11-slim-bookworm vs library/python:3.12.10-slim-bookworm
+B layers: 4; identical-digest layers (already shared by containerd): 0 = 0.0 MB compressed
+differing layers: 4 = 45.4 MB compressed
+uncompressed tar bytes: 129.0 MB; regular-file payload: 124.3 MB (5018 files)
+policy                        objects  covered%  reuse% of payload
+SOCI span digest (4MiB)            33     100.0               0.00   (of uncompressed tar bytes)
+P1_filescoped_tinygap            2020      97.0              60.18
+P1b_filescoped_allfiles          5070     100.0              62.57
+P2_packed                         338     100.0              47.72
+P3_packed_spannested              360     100.0              42.81
+H_hybrid_small64K                 901     100.0              58.97
+H_hybrid_small128K                556     100.0              55.89
+H_hybrid_small256K                389     100.0              52.08
+H2_file>=16K_pack<16K@64K        1587     100.0              61.78
+P4_rawtar                         214     103.9              19.30
+P5_fixed1M_infile                5045     100.0              62.57
+
+### library/nginx:1.29.1 vs library/nginx:1.29.0
+B layers: 7; identical-digest layers (already shared by containerd): 0 = 0.0 MB compressed
+differing layers: 7 = 72.3 MB compressed
+uncompressed tar bytes: 196.5 MB; regular-file payload: 192.4 MB (4164 files)
+policy                        objects  covered%  reuse% of payload
+SOCI span digest (4MiB)            52     100.0               0.00   (of uncompressed tar bytes)
+P1_filescoped_tinygap            1487      98.5              73.06
+P1b_filescoped_allfiles          4324     100.0              74.22
+P2_packed                         451     100.0              68.02
+P3_packed_spannested              477     100.0              50.14
+H_hybrid_small64K                 836     100.0              72.39
+H_hybrid_small128K                587     100.0              71.34
+H_hybrid_small256K                473     100.0              69.84
+H2_file>=16K_pack<16K@64K        1290     100.0              73.75
+P4_rawtar                         314     102.2              54.44
+P5_fixed1M_infile                4255     100.0              74.22
+
+### library/node:22.20.0-bookworm-slim vs library/node:22.19.0-bookworm-slim
+B layers: 5; identical-digest layers (already shared by containerd): 0 = 0.0 MB compressed
+differing layers: 5 = 79.4 MB compressed
+uncompressed tar bytes: 232.0 MB; regular-file payload: 226.4 MB (6054 files)
+policy                        objects  covered%  reuse% of payload
+SOCI span digest (4MiB)            58     100.0              18.25   (of uncompressed tar bytes)
+P1_filescoped_tinygap            2189      97.8              55.37
+P1b_filescoped_allfiles          6288     100.0              57.54
+P2_packed                         475     100.0              56.04
+P3_packed_spannested              510     100.0              45.10
+H_hybrid_small64K                1004     100.0              56.97
+H_hybrid_small128K                675     100.0              56.84
+H_hybrid_small256K                526     100.0              56.52
+H2_file>=16K_pack<16K@64K        1617     100.0              57.29
+P4_rawtar                         370     102.5              43.75
+P5_fixed1M_infile                6190     100.0              43.49
+
+### library/redis:8.0.3 vs library/redis:8.0.2
+B layers: 7; identical-digest layers (already shared by containerd): 1 = 0.0 MB compressed
+differing layers: 6 = 49.5 MB compressed
+uncompressed tar bytes: 131.0 MB; regular-file payload: 127.9 MB (3284 files)
+policy                        objects  covered%  reuse% of payload
+SOCI span digest (4MiB)            36     100.0               0.00   (of uncompressed tar bytes)
+P1_filescoped_tinygap            1178      98.1              48.38
+P1b_filescoped_allfiles          3388     100.0              49.72
+P2_packed                         299     100.0              40.93
+P3_packed_spannested              319     100.0              32.97
+H_hybrid_small64K                 641     100.0              47.38
+H_hybrid_small128K                430     100.0              45.78
+H_hybrid_small256K                333     100.0              43.72
+H2_file>=16K_pack<16K@64K        1020     100.0              49.25
+P4_rawtar                         210     102.5              24.24
+P5_fixed1M_infile                3343     100.0              49.72
+
+### library/traefik:v3.4.1 vs library/traefik:v3.4.0
+B layers: 4; identical-digest layers (already shared by containerd): 1 = 3.6 MB compressed
+differing layers: 3 = 54.7 MB compressed
+uncompressed tar bytes: 216.8 MB; regular-file payload: 216.1 MB (506 files)
+policy                        objects  covered%  reuse% of payload
+SOCI span digest (4MiB)            53     100.0               0.00   (of uncompressed tar bytes)
+P1_filescoped_tinygap             350      99.7              13.65
+P1b_filescoped_allfiles           845     100.0              13.94
+P2_packed                         345     100.0              13.94
+P3_packed_spannested              373     100.0              10.94
+H_hybrid_small64K                 354     100.0              13.94
+H_hybrid_small128K                348     100.0              13.94
+H_hybrid_small256K                345     100.0              13.94
+H2_file>=16K_pack<16K@64K         355     100.0              13.94
+P4_rawtar                         344     100.3              13.48
+P5_fixed1M_infile                 711     100.0               0.46
+
+### library/postgres:17.6 vs library/postgres:17.5
+B layers: 14; identical-digest layers (already shared by containerd): 0 = 0.0 MB compressed
+differing layers: 14 = 161.1 MB compressed
+uncompressed tar bytes: 460.4 MB; regular-file payload: 453.3 MB (7733 files)
+policy                        objects  covered%  reuse% of payload
+SOCI span digest (4MiB)           119     100.0               6.44   (of uncompressed tar bytes)
+P1_filescoped_tinygap            4179      98.8              84.41
+P1b_filescoped_allfiles          8166     100.0              85.48
+P2_packed                        1004     100.0              82.56
+P3_packed_spannested             1069     100.0              54.23
+H_hybrid_small64K                1977     100.0              84.53
+H_hybrid_small128K               1383     100.0              83.98
+H_hybrid_small256K               1101     100.0              83.28
+H2_file>=16K_pack<16K@64K        3226     100.0              85.29
+P4_rawtar                         725     101.6              66.36
+P5_fixed1M_infile                7988     100.0              85.48
+
+### Cross-family sharing (H2 policy), each image vs union of the other five
+image                                         payload MB  shared w/ any other image %
+library/python:3.12.11-slim-bookworm               124.3                        68.59
+library/nginx:1.29.1                               192.4                        45.30
+library/node:22.20.0-bookworm-slim                 226.4                        33.50
+library/redis:8.0.3                                127.9                        62.98
+library/postgres:17.6                              453.3                         0.57
+library/traefik:v3.4.1                             224.0                         0.02
+### Block-granular fetch bound (blockskip.py), after the structural fix: headers carried in the index, misses fetched per deflate block
+library/python:3.12.11-slim-bookworm   registry bytes on warm start:  44.4% of today (   84 range reqs; today   33)  | coalesced <128K gaps:  47.6% (  42 reqs) | files openable with zero network:  71.3% of files,  61.8% of bytes | median deflate block 16.9 KiB compressed
+library/nginx:1.29.1                   registry bytes on warm start:  30.4% of today (   75 range reqs; today   52)  | coalesced <128K gaps:  31.8% (  39 reqs) | files openable with zero network:  65.3% of files,  73.7% of bytes | median deflate block 18.6 KiB compressed
+library/node:22.20.0-bookworm-slim     registry bytes on warm start:  41.7% of today (   12 range reqs; today   58)  | coalesced <128K gaps:  41.8% (   8 reqs) | files openable with zero network:  93.1% of files,  43.2% of bytes | median deflate block 19.7 KiB compressed
+library/redis:8.0.3                    registry bytes on warm start:  55.2% of today (   64 range reqs; today   36)  | coalesced <128K gaps:  56.7% (  32 reqs) | files openable with zero network:  62.4% of files,  49.2% of bytes | median deflate block 17.8 KiB compressed
+library/traefik:v3.4.1                 registry bytes on warm start:  93.0% of today (   10 range reqs; today   53)  | coalesced <128K gaps:  93.0% (  10 reqs) | files openable with zero network:  99.8% of files,   0.5% of bytes | median deflate block 21.3 KiB compressed
+library/postgres:17.6                  registry bytes on warm start:  19.2% of today (   56 range reqs; today  119)  | coalesced <128K gaps:  19.8% (  32 reqs) | files openable with zero network:  75.1% of files,  85.3% of bytes | median deflate block 19.6 KiB compressed

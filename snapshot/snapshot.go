@@ -116,6 +116,10 @@ type FileSystem interface {
 	IDMapMount(ctx context.Context, mountpoint, activeLayerID string, idmap idtools.IDMap) (string, error)
 	IDMapMountLocal(ctx context.Context, mountpoint, activeLayerID string, idmap idtools.IDMap) (string, error)
 	CleanImage(ctx context.Context, digest string) error
+	// ReleaseLayer is called after a layer's snapshot has been removed, so
+	// node-level caches keyed by layer (the chunk cache) can drop what only
+	// that layer referenced.
+	ReleaseLayer(ctx context.Context, layerDigest string) error
 }
 
 // SnapshotterConfig is used to configure the remote snapshotter instance
@@ -665,6 +669,13 @@ func (o *snapshotter) Remove(ctx context.Context, key string) (err error) {
 		err = o.fs.CleanImage(ctx, dgst)
 		if err != nil {
 			err = fmt.Errorf("error cleaning image operations: %w", err)
+		}
+		// The layer's snapshot is gone from this node: release what the
+		// chunk cache kept on its behalf. Best effort.
+		if ld := sn.Labels[ctdsnapshotters.TargetLayerDigestLabel]; ld != "" {
+			if rerr := o.fs.ReleaseLayer(ctx, ld); rerr != nil {
+				log.G(ctx).WithError(rerr).WithField("layer", ld).Warn("failed to release layer from chunk cache")
+			}
 		}
 	}
 	return err

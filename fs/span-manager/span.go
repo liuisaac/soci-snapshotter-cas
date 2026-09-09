@@ -38,6 +38,10 @@ const (
 	fetched
 	// A span is in Uncompressed state when it's uncompressed and its uncompressed content is cached.
 	uncompressed
+	// A span is in Chunked state when every byte of it is held by resident
+	// chunks in the node-global content-addressed store, so no per-layer copy
+	// is kept. Only reachable when a chunk index is attached (see cas.go).
+	chunked
 )
 
 const (
@@ -52,6 +56,9 @@ var stateTransitionMap = map[spanState][]spanState{
 	unrequested: {
 		// when span starts being fetched; it makes other goroutines aware of this
 		requested,
+		// when the chunk store already holds every chunk of the span, so the
+		// background fetcher can skip the registry entirely
+		chunked,
 	},
 	requested: {
 		// when a span fetch fails; change back to unrequested so other goroutines can request again
@@ -64,6 +71,16 @@ var stateTransitionMap = map[spanState][]spanState{
 	fetched: {
 		// when span data request comes and span is fetched by bg-fetcher; compressed span is available in cache
 		uncompressed,
+		// when every chunk of the span has been published; the compressed copy is released
+		chunked,
+	},
+	uncompressed: {
+		// when every chunk of the span has been published; the uncompressed copy is released
+		chunked,
+	},
+	chunked: {
+		// when a chunk turns out to be missing or corrupt; the span is fetched again like a cold one
+		unrequested,
 	},
 }
 

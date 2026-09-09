@@ -308,6 +308,10 @@ func (c *countingCache) Get(key string, opts ...cache.Option) (cache.Reader, err
 	return nil, nil
 }
 
+func (c *countingCache) Remove(key string) error {
+	return nil
+}
+
 func (c *countingCache) Close() error {
 	return nil
 }

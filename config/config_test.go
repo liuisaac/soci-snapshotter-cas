@@ -92,6 +92,41 @@ func TestConfigDefaults(t *testing.T) {
 			actual:   cfg.PrefetchConfig.MaxConcurrency,
 		},
 		{
+			name:     "cas enabled",
+			expected: defaultCASEnable,
+			actual:   cfg.CASConfig.Enable,
+		},
+		{
+			name:     "cas retention",
+			expected: defaultCASRetention,
+			actual:   cfg.CASConfig.Retention,
+		},
+		{
+			name:     "cas max bytes",
+			expected: int64(defaultCASMaxBytes),
+			actual:   cfg.CASConfig.MaxBytes,
+		},
+		{
+			name:     "cas namespace scoped",
+			expected: defaultCASNamespaceScoped,
+			actual:   cfg.CASConfig.NamespaceScoped,
+		},
+		{
+			name:     "cas max open files",
+			expected: defaultCASMaxOpenFiles,
+			actual:   cfg.CASConfig.MaxOpenFiles,
+		},
+		{
+			name:     "cas publish workers",
+			expected: defaultCASPublishWorkers,
+			actual:   cfg.CASConfig.PublishWorkers,
+		},
+		{
+			name:     "cas publish queue bytes",
+			expected: int64(defaultCASPublishQueueBytes),
+			actual:   cfg.CASConfig.PublishQueueBytes,
+		},
+		{
 			name:     "fuse attr timeout",
 			expected: int64(defaultFuseTimeoutSec),
 			actual:   cfg.FuseConfig.AttrTimeout,

@@ -90,6 +90,11 @@ type BlobCache interface {
 	// from cache
 	Get(key string, opts ...Option) (Reader, error)
 
+	// Remove drops the specified contents from the cache. Removing a key
+	// that is not cached is not an error. Readers already open on the key
+	// keep working.
+	Remove(key string) error
+
 	// Close closes the cache
 	Close() error
 }
@@ -368,6 +373,23 @@ func (dc *directoryCache) Close() error {
 	return os.RemoveAll(dc.directory)
 }
 
+// Remove deletes the cached file for key and drops it from the in-memory
+// tiers. It is used by the content-addressed chunk cache once a span's bytes
+// are fully represented as chunks, so the per-layer copy is no longer needed.
+func (dc *directoryCache) Remove(key string) error {
+	if dc.isClosed() {
+		return fmt.Errorf("cache is already closed")
+	}
+	if !dc.direct {
+		dc.cache.Remove(key)
+		dc.fileCache.Remove(key)
+	}
+	if err := os.Remove(dc.cachePath(key)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 func (dc *directoryCache) isClosed() bool {
 	dc.closedMu.Lock()
 	closed := dc.closed
@@ -417,6 +439,14 @@ func (mc *MemoryCache) Add(key string, opts ...Option) (Writer, error) {
 		},
 		abortFunc: func() error { return nil },
 	}, nil
+}
+
+// Remove drops key from the in-memory cache.
+func (mc *MemoryCache) Remove(key string) error {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	delete(mc.Membuf, key)
+	return nil
 }
 
 func (mc *MemoryCache) Close() error {

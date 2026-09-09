@@ -166,6 +166,40 @@ const (
 	// per zTOC-indexed layer) with no cross-image bound, so a high value here
 	// under parallel pulls indicates registry/connection contention.
 	ZtocFetch = "ztoc_fetch"
+
+	// Content-addressed chunk cache (CAS) metrics. See docs/design-docs/chunk-cache.
+	//
+	// CASBytesHit / CASBytesMiss are bytes of file reads served from resident
+	// chunks (or index meta) versus bytes that had to be fetched.
+	CASBytesHit  = "cas_bytes_hit"
+	CASBytesMiss = "cas_bytes_miss"
+	// CASRegistryBytesFetched counts compressed bytes fetched by the chunk
+	// path (block-granular ranges); CASRangeRequestCount counts the requests.
+	CASRegistryBytesFetched = "cas_registry_bytes_fetched"
+	CASRangeRequestCount    = "cas_range_request_count"
+	// CASFallbackCount counts reads that used the span path unchanged: range
+	// not covered by the index, or a chunk fetch failure.
+	CASFallbackCount = "cas_fallback_count"
+	// CASWindowFallbackCount counts block fetches whose 32 KiB window could
+	// not be assembled locally and that fetched from the span checkpoint.
+	CASWindowFallbackCount = "cas_window_fallback_count"
+	// CASChunkPublishCount counts chunks handed to the publisher; Dropped
+	// counts chunks not cached because the publish queue was full.
+	CASChunkPublishCount = "cas_chunk_publish_count"
+	CASChunkDroppedCount = "cas_chunk_dropped_count"
+	// CASChunkDigestMismatchCount counts fetched chunks that failed to match
+	// the index digest (registry served different bytes).
+	CASChunkDigestMismatchCount = "cas_chunk_digest_mismatch_count"
+	// CASChunkCorruptCount counts resident chunks that failed to open or read.
+	CASChunkCorruptCount = "cas_chunk_corrupt_count"
+	// CASBackgroundFetchSkippedCount counts background/prefetch spans whose
+	// chunks were all resident (no registry traffic).
+	CASBackgroundFetchSkippedCount = "cas_background_fetch_skipped_count"
+	// CASStoreEvictedBytes is the number of retained chunk bytes evicted by
+	// the byte cap, daemon-wide. CASStoreFullCount counts publishes refused
+	// because the retained tier had no room, daemon-wide.
+	CASStoreEvictedBytes = "cas_store_evicted_bytes"
+	CASStoreFullCount    = "cas_store_full_count"
 )
 
 var (

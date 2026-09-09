@@ -24,6 +24,7 @@ import (
 	"io"
 	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/awslabs/soci-snapshotter/cache"
 	commonmetrics "github.com/awslabs/soci-snapshotter/fs/metrics/common"
@@ -55,6 +56,9 @@ type SpanManager struct {
 	layerSha                          digest.Digest
 	maxSpanVerificationFailureRetries int
 	closeOnce                         sync.Once
+	// cas is the optional content-addressed chunk cache attachment (cas.go).
+	// nil means the stock span path is used for everything.
+	cas atomic.Pointer[casAttachment]
 }
 
 type spanInfo struct {
@@ -170,6 +174,16 @@ func (m *SpanManager) FetchSingleSpan(spanID compression.SpanID) error {
 	if !s.checkState(unrequested) {
 		return nil
 	}
+	// With a chunk index attached, the background fetcher fetches only the
+	// span's non-resident chunks, at block granularity, and publishes them;
+	// nothing is written to the per-layer span cache.
+	if c := m.cas.Load(); c != nil {
+		if err := m.fetchSpanChunks(c, s); err == nil {
+			return nil
+		} else {
+			log.L.WithError(err).Debugf("cas: background chunk fetch for span %d failed; using span path", spanID)
+		}
+	}
 
 	_, err := m.fetchAndCacheSpan(spanID, false)
 	return err
@@ -184,23 +198,26 @@ func (m *SpanManager) ResolveSpan(spanID compression.SpanID) error {
 
 	s := m.spans[spanID]
 
-	if s.checkState(uncompressed) {
+	if s.checkState(uncompressed) || s.checkState(chunked) {
 		return nil
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.checkState(uncompressed) {
+	if s.checkState(uncompressed) || s.checkState(chunked) {
 		return nil
+	}
+	if c := m.cas.Load(); c != nil && s.checkState(unrequested) {
+		if err := m.fetchSpanChunks(c, s); err == nil {
+			return nil
+		} else {
+			log.L.WithError(err).Debugf("cas: prefetch chunk fetch for span %d failed; using span path", spanID)
+		}
 	}
 
 	_, err := m.fetchAndCacheSpan(spanID, true) // true = uncompress
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return err
 }
 
 // resolveSpan ensures the span exists in cache and is uncompressed by calling
@@ -216,8 +233,18 @@ func (m *SpanManager) resolveSpan(spanID compression.SpanID) error {
 }
 
 // GetContents returns a reader for the requested contents. The contents may be
-// across multiple spans.
+// across multiple spans. With a chunk index attached, resident chunks are
+// served from the content-addressed store and only the rest goes to spans.
 func (m *SpanManager) GetContents(startUncompOffset, endUncompOffset compression.Offset) (io.ReadCloser, error) {
+	if c := m.cas.Load(); c != nil {
+		return m.getContentsCAS(c, startUncompOffset, endUncompOffset)
+	}
+	return m.getContentsFromSpans(startUncompOffset, endUncompOffset)
+}
+
+// getContentsFromSpans is the span path: one goroutine per span covering the
+// range, results concatenated.
+func (m *SpanManager) getContentsFromSpans(startUncompOffset, endUncompOffset compression.Offset) (io.ReadCloser, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	si := m.getSpanInfo(startUncompOffset, endUncompOffset)
@@ -295,7 +322,12 @@ func (m *SpanManager) getSpanContent(spanID compression.SpanID, offsetStart, off
 
 	// return from cache directly if cached and uncompressed
 	if s.checkState(uncompressed) {
-		return m.getSpanFromCache(s.id, offsetStart, size)
+		rc, err := m.getSpanFromCache(s.id, offsetStart, size)
+		if err == nil || m.cas.Load() == nil {
+			return rc, err
+		}
+		// The span may have been released to the chunk store between the
+		// state check and the open; re-examine under the lock.
 	}
 
 	s.mu.Lock()
@@ -303,6 +335,21 @@ func (m *SpanManager) getSpanContent(spanID compression.SpanID, offsetStart, off
 	// check again after acquiring lock
 	if s.checkState(uncompressed) {
 		return m.getSpanFromCache(s.id, offsetStart, size)
+	}
+
+	// every byte of the span lives in resident chunks
+	if s.checkState(chunked) {
+		if c := m.cas.Load(); c != nil {
+			rc, err := m.readChunkedSpan(c, s, offsetStart, size)
+			if err == nil {
+				return rc, nil
+			}
+			log.L.WithError(err).Warnf("cas: refetching span %d", s.id)
+		}
+		// a chunk is missing or the attachment is gone: fetch like a cold span
+		if err := s.setState(unrequested); err != nil {
+			return nil, err
+		}
 	}
 
 	// if cached but not uncompressed, uncompress and cache the span content
@@ -495,6 +542,7 @@ func (m *SpanManager) verifySpanContents(compressedData []byte, spanID compressi
 func (m *SpanManager) Close() {
 	m.closeOnce.Do(func() {
 		log.L.Debug("Spancache finalizer called. Cleaning up spancache")
+		m.closeCAS()
 		if m.zinfo != nil {
 			m.zinfo.Close()
 		}

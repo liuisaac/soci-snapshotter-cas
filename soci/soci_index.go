@@ -297,6 +297,7 @@ type builderConfig struct {
 	optimizations       []Optimization
 	forceRecreateZtocs  bool
 	prefetchPaths       []string
+	chunkIndex          bool
 }
 
 func (b *builderConfig) hasOptimization(o Optimization) bool {
@@ -445,6 +446,12 @@ type IndexBuilder struct {
 	blobStore    store.Store
 	config       *builderConfig
 	ztocBuilder  *ztoc.Builder
+
+	// chunkDescs collects chunk index descriptors built during one build so
+	// they can be added to the index manifest beside the zTOCs. Guarded by
+	// chunkMu because layers are built concurrently.
+	chunkMu    sync.Mutex
+	chunkDescs []ocispec.Descriptor
 }
 
 // NewIndexBuilder returns an `IndexBuilder` that is used to create soci indices.
@@ -525,6 +532,9 @@ type ztocWithLayer struct {
 func (b *IndexBuilder) build(ctx context.Context, img images.Image, buildCfg buildConfig) (*IndexWithMetadata, error) {
 	platformMatcher := platforms.OnlyStrict(buildCfg.platform)
 	enablePrefetch := len(b.config.prefetchPaths) > 0
+	b.chunkMu.Lock()
+	b.chunkDescs = nil
+	b.chunkMu.Unlock()
 	// we get manifest descriptor before calling images.Manifest, since after calling
 	// images.Manifest, images.Children will error out when reading the manifest blob (this happens on containerd side)
 	imgManifestDesc, err := GetImageManifestDescriptor(ctx, b.contentStore, img.Target, platformMatcher)
@@ -607,6 +617,9 @@ func (b *IndexBuilder) build(ctx context.Context, img images.Image, buildCfg bui
 			ztocsDesc = append(ztocsDesc, *desc)
 		}
 	}
+	b.chunkMu.Lock()
+	ztocsDesc = append(ztocsDesc, b.chunkDescs...)
+	b.chunkMu.Unlock()
 
 	if len(ztocsDesc) == 0 {
 		return nil, ErrEmptyIndex
@@ -693,6 +706,9 @@ func (b *IndexBuilder) buildSociLayer(ctx context.Context, desc ocispec.Descript
 
 			fmt.Printf("layer %s -> ztoc %s (already exists)\n", desc.Digest, existingZtoc.Digest)
 			b.addSociLayerAnnotations(&desc, existingZtoc, toc)
+			if err := b.ensureChunkIndex(ctx, desc, *existingZtoc, compressionAlgo, ""); err != nil {
+				return nil, nil, err
+			}
 			return existingZtoc, toc, nil
 		}
 	}
@@ -751,6 +767,9 @@ func (b *IndexBuilder) buildSociLayer(ctx context.Context, desc ocispec.Descript
 
 	fmt.Printf("layer %s -> ztoc %s\n", desc.Digest, ztocDesc.Digest)
 	b.addSociLayerAnnotations(&desc, &ztocDesc, toc)
+	if err := b.ensureChunkIndex(ctx, desc, ztocDesc, compressionAlgo, tmpFile.Name()); err != nil {
+		return nil, nil, err
+	}
 	return &ztocDesc, toc, nil
 }
 

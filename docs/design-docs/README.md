@@ -28,3 +28,15 @@ To meet these use-cases, SOCI will implement a separate load order document (LOD
 which files or file-segments to load. Because it is a separate artifact, a single image can have
 many LODs. At container launch time, the appropriate LOD can be retrieved using business logic
 specified by the administrator.
+
+## Content-addressed chunk cache (CAS)
+
+Status: proposed, implemented behind a flag. See
+[chunk-cache/README.md](chunk-cache/README.md) and the adversarial review in
+[chunk-cache/CRITIQUE.md](chunk-cache/CRITIQUE.md). Cross-image reuse of
+uncompressed file-payload chunks, published as a sibling artifact to the zTOC
+that also carries tar headers and every deflate block boundary, so misses are
+fetched per block instead of per span. Chunks live exactly as long as mounted
+layers (default) or as long as containerd keeps the snapshot; never by time.
+Measured on six Docker Hub image pairs: 19–55 % of today's registry bytes on
+a warm start for Debian-based images.

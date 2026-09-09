@@ -61,6 +61,16 @@ skip_check_snapshotter_supported = false
   enable = false
   max_concurrency = 0
 
+[cas]
+  enable = false
+  retention = 'mount'
+  max_bytes = 0
+  low_watermark_bytes = 0
+  namespace_scoped = false
+  publish_workers = 2
+  publish_queue_bytes = 33554432
+  max_open_files = 128
+
 [pull_modes]
   [pull_modes.soci_v1]
     enable = false
