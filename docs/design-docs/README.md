@@ -31,8 +31,12 @@ specified by the administrator.
 
 ## Content-addressed chunk cache (CAS)
 
-Status: proposed. See [chunk-cache/README.md](chunk-cache/README.md). Cross-image
-reuse of uncompressed file-payload chunks, published as a sibling artifact to the
-zTOC, with a pinned/retained two-tier store bounded by a disk byte cap and no
-time-based eviction. Includes reproducible measurements showing span digests give
-0 % reuse across patch bumps while file-scoped CDC gives 49–85 %.
+Status: proposed, implemented behind a flag. See
+[chunk-cache/README.md](chunk-cache/README.md) and the adversarial review in
+[chunk-cache/CRITIQUE.md](chunk-cache/CRITIQUE.md). Cross-image reuse of
+uncompressed file-payload chunks, published as a sibling artifact to the zTOC
+that also carries tar headers and every deflate block boundary, so misses are
+fetched per block instead of per span. Chunks live exactly as long as mounted
+layers (default) or as long as containerd keeps the snapshot; never by time.
+Measured on six Docker Hub image pairs: 19–55 % of today's registry bytes on
+a warm start for Debian-based images.

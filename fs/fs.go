@@ -797,6 +797,11 @@ func (fs *filesystem) CleanImage(ctx context.Context, imgDigest string) error {
 	return nil
 }
 
+// ReleaseLayer forwards a snapshot removal to the chunk cache.
+func (fs *filesystem) ReleaseLayer(ctx context.Context, layerDigest string) error {
+	return fs.resolver.ReleaseLayer(ctx, layerDigest)
+}
+
 func (fs *filesystem) MountLocal(ctx context.Context, mountpoint string, labels map[string]string, mounts []mount.Mount) error {
 	imageRef, ok := labels[ctdsnapshotters.TargetRefLabel]
 	if !ok {

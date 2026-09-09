@@ -24,6 +24,7 @@ import (
 	"io"
 	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/awslabs/soci-snapshotter/cache"
 	commonmetrics "github.com/awslabs/soci-snapshotter/fs/metrics/common"
@@ -57,7 +58,7 @@ type SpanManager struct {
 	closeOnce                         sync.Once
 	// cas is the optional content-addressed chunk cache attachment (cas.go).
 	// nil means the stock span path is used for everything.
-	cas *casAttachment
+	cas atomic.Pointer[casAttachment]
 }
 
 type spanInfo struct {
@@ -173,10 +174,15 @@ func (m *SpanManager) FetchSingleSpan(spanID compression.SpanID) error {
 	if !s.checkState(unrequested) {
 		return nil
 	}
-	// With a chunk index attached, a span whose chunks are all resident in
-	// the node-global store needs no registry fetch at all.
-	if c := m.cas; c != nil && m.markChunkedIfResident(c, s) {
-		return nil
+	// With a chunk index attached, the background fetcher fetches only the
+	// span's non-resident chunks, at block granularity, and publishes them;
+	// nothing is written to the per-layer span cache.
+	if c := m.cas.Load(); c != nil {
+		if err := m.fetchSpanChunks(c, s); err == nil {
+			return nil
+		} else {
+			log.L.WithError(err).Debugf("cas: background chunk fetch for span %d failed; using span path", spanID)
+		}
 	}
 
 	_, err := m.fetchAndCacheSpan(spanID, false)
@@ -197,24 +203,21 @@ func (m *SpanManager) ResolveSpan(spanID compression.SpanID) error {
 	}
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	if s.checkState(uncompressed) || s.checkState(chunked) {
-		s.mu.Unlock()
 		return nil
 	}
-	if c := m.cas; c != nil && s.checkState(unrequested) && m.markChunkedIfResident(c, s) {
-		s.mu.Unlock()
-		return nil
+	if c := m.cas.Load(); c != nil && s.checkState(unrequested) {
+		if err := m.fetchSpanChunks(c, s); err == nil {
+			return nil
+		} else {
+			log.L.WithError(err).Debugf("cas: prefetch chunk fetch for span %d failed; using span path", spanID)
+		}
 	}
 
 	_, err := m.fetchAndCacheSpan(spanID, true) // true = uncompress
-	s.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	if c := m.cas; c != nil {
-		m.schedulePublish(c, s.startUncompOffset, s.endUncompOffset)
-	}
-	return nil
+	return err
 }
 
 // resolveSpan ensures the span exists in cache and is uncompressed by calling
@@ -233,7 +236,7 @@ func (m *SpanManager) resolveSpan(spanID compression.SpanID) error {
 // across multiple spans. With a chunk index attached, resident chunks are
 // served from the content-addressed store and only the rest goes to spans.
 func (m *SpanManager) GetContents(startUncompOffset, endUncompOffset compression.Offset) (io.ReadCloser, error) {
-	if c := m.cas; c != nil {
+	if c := m.cas.Load(); c != nil {
 		return m.getContentsCAS(c, startUncompOffset, endUncompOffset)
 	}
 	return m.getContentsFromSpans(startUncompOffset, endUncompOffset)
@@ -320,7 +323,7 @@ func (m *SpanManager) getSpanContent(spanID compression.SpanID, offsetStart, off
 	// return from cache directly if cached and uncompressed
 	if s.checkState(uncompressed) {
 		rc, err := m.getSpanFromCache(s.id, offsetStart, size)
-		if err == nil || m.cas == nil {
+		if err == nil || m.cas.Load() == nil {
 			return rc, err
 		}
 		// The span may have been released to the chunk store between the
@@ -336,7 +339,7 @@ func (m *SpanManager) getSpanContent(spanID compression.SpanID, offsetStart, off
 
 	// every byte of the span lives in resident chunks
 	if s.checkState(chunked) {
-		if c := m.cas; c != nil {
+		if c := m.cas.Load(); c != nil {
 			rc, err := m.readChunkedSpan(c, s, offsetStart, size)
 			if err == nil {
 				return rc, nil

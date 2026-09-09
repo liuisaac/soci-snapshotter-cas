@@ -102,13 +102,19 @@ const (
 	// defaultCASEnable is the default value for whether the content-addressed
 	// chunk cache is enabled.
 	defaultCASEnable = false
+	// defaultCASRetention is the default chunk lifecycle: today's.
+	defaultCASRetention = "mount"
 	// defaultCASMaxBytes is the default retained-tier cap of the chunk cache.
-	// 0 keeps today's lifecycle: nothing survives its last referencing layer.
+	// Unused with "mount" retention; required to be set for "snapshot".
 	defaultCASMaxBytes = 0
+	// defaultCASNamespaceScoped scopes stores by containerd namespace.
+	defaultCASNamespaceScoped = false
 	// defaultCASPublishWorkers is the number of goroutines writing chunks.
 	defaultCASPublishWorkers = 2
 	// defaultCASPublishQueueBytes bounds bytes waiting to be written.
-	defaultCASPublishQueueBytes = 128 << 20
+	defaultCASPublishQueueBytes = 32 << 20
+	// defaultCASMaxOpenFiles bounds the chunk descriptor cache.
+	defaultCASMaxOpenFiles = 128
 
 	defaultValidIntervalSec = 60
 

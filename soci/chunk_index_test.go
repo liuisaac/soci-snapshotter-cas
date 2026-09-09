@@ -101,9 +101,16 @@ func TestBuildSociLayerWithChunkIndex(t *testing.T) {
 	}
 	raw, _ := io.ReadAll(rc)
 	rc.Close()
-	ix, err := cas.Parse(raw)
+	rt, err := cas.Expand(raw)
 	if err != nil {
 		t.Fatal(err)
+	}
+	ix, err := cas.Parse(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ix.NumBlocks() == 0 || ix.CompressedSize() != uint64(len(layerBytes)) || ix.MetaBytes() == 0 {
+		t.Fatalf("blocks %d compressed %d meta %d", ix.NumBlocks(), ix.CompressedSize(), ix.MetaBytes())
 	}
 	if ix.LayerDigest() != layerDesc.Digest || ix.ZtocDigest() != ztocDesc.Digest {
 		t.Fatal("index not bound to layer and ztoc")

@@ -90,12 +90,33 @@ func (b *IndexBuilder) buildChunkIndex(ctx context.Context, layerDesc, ztocDesc 
 	opts := cas.DefaultBuildOptions()
 	opts.LayerDigest = layerDesc.Digest
 	opts.ZtocDigest = ztocDesc.Digest
+	opts.CompressedSize = uint64(layerDesc.Size)
+	switch compressionAlgo {
+	case compression.Gzip:
+		// Every deflate block boundary, so the runtime can fetch one block
+		// instead of one span. Multi-member gzip (rare; some pigz modes)
+		// gets no block table and keeps span-granular fetches.
+		bbs, err := compression.GzipBlockBoundaries(layerFile)
+		if err != nil && !errors.Is(err, compression.ErrMultiMemberGzip) {
+			return nil, fmt.Errorf("chunk index: block scan: %w", err)
+		}
+		if err == nil {
+			opts.Blocks = make([]cas.Block, len(bbs))
+			for i, b := range bbs {
+				opts.Blocks[i] = cas.Block{In: uint64(b.In), Out: uint64(b.Out), Bits: b.Bits}
+			}
+		} else {
+			log.G(ctx).WithField("layer", layerDesc.Digest).Info("multi-member gzip layer: chunk index without block table")
+		}
+	case compression.Uncompressed:
+		opts.LayerUncompressed = true
+	}
 	start := time.Now()
 	m, err := cas.BuildFromTar(r, opts)
 	if err != nil {
 		return nil, fmt.Errorf("chunk index: build: %w", err)
 	}
-	raw, err := cas.Marshal(m)
+	raw, err := cas.Marshal(m, true)
 	if err != nil {
 		return nil, fmt.Errorf("chunk index: marshal: %w", err)
 	}
@@ -133,10 +154,13 @@ func (b *IndexBuilder) buildChunkIndex(ctx context.Context, layerDesc, ztocDesc 
 		"layer":    layerDesc.Digest,
 		"chunks":   len(m.Chunks),
 		"segments": len(m.Segments),
+		"blocks":   len(m.Blocks),
 		"payload":  m.PayloadBytes,
+		"meta":     len(m.Meta),
+		"size":     len(raw),
 		"took":     time.Since(start),
 	}).Debug("built chunk index")
-	fmt.Printf("layer %s -> chunk index %s (%d chunks)\n", layerDesc.Digest, desc.Digest, len(m.Chunks))
+	fmt.Printf("layer %s -> chunk index %s (%d chunks, %d blocks, %d bytes)\n", layerDesc.Digest, desc.Digest, len(m.Chunks), len(m.Blocks), len(raw))
 	return &desc, nil
 }
 
@@ -172,7 +196,7 @@ func (b *IndexBuilder) getExistingChunkIndex(ctx context.Context, layerDesc, zto
 		return nil
 	}
 	defer rc.Close()
-	head := make([]byte, 160)
+	head := make([]byte, 192)
 	if _, err := io.ReadFull(rc, head); err != nil {
 		return nil
 	}

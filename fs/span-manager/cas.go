@@ -17,10 +17,12 @@
 package spanmanager
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -33,46 +35,86 @@ import (
 
 // Content-addressed chunk cache integration.
 //
-// With a chunk index attached, GetContents consults the node-global chunk
-// store first. Hits are served with pread from immutable chunk files. Misses
-// go through the stock span path unchanged (same registry fetches, same
-// per-layer span cache) and afterwards the span's bytes are cut into chunks
-// and handed to the publisher. A chunk that straddles a span boundary is
-// completed only from spans that are already on local disk, never by fetching
-// a neighbour. Once every chunk overlapping a span is resident the per-layer
-// copy of the span is deleted and the span moves to the `chunked` state.
+// With a chunk index attached, GetContents resolves the requested range to
+// index segments. Meta segments (tar headers, padding) are served from the
+// index itself; chunk segments are served from the node-global store when
+// resident. Missing chunks are fetched at deflate-block granularity: the
+// index carries every block boundary of the layer, a block boundary is a
+// zTOC checkpoint without its 32 KiB window, and the window is rebuilt from
+// resident chunks and index meta bytes. So a changed 512-byte header or a
+// changed chunk costs the registry one block (~50 KiB uncompressed), not a
+// 4 MiB span. Fetched bytes are verified against the chunk digests in the
+// index, published, and served.
+//
+// The per-layer span cache is not written on this path. It remains the
+// fallback: any failure of the chunk path for a range (store full, digest
+// mismatch, window unavailable and checkpoint path failing) serves that
+// range through getContentsFromSpans exactly as without the feature.
 //
 // Invariants relied upon:
 //   - chunks referenced by this layer are pinned in the store from AttachCAS
 //     until Close, so a `chunked` span's bytes cannot be evicted underneath
 //     it; a missing chunk therefore means corruption and triggers a refetch;
-//   - the chunk index was validated against the layer and zTOC digests by the
-//     caller, so its offsets are trustworthy;
-//   - the store verifies content against its digest on publish, so a
-//     resident chunk is exactly the bytes the index promises.
+//   - the index was validated against the layer and zTOC digests by the
+//     caller, and its checksum verified, so offsets, block boundaries and
+//     meta bytes are trustworthy;
+//   - the store verifies content against its digest on publish, and this
+//     file verifies every fetched chunk before serving it, so no byte ever
+//     reaches a reader without matching a digest from the trusted index.
 
 const (
-	// maxConcurrentPublish bounds span publications in flight per layer; each
-	// holds at most one span buffer plus its immediate neighbours.
-	maxConcurrentPublish = 2
-	// maxNeighbourSpans bounds how far a straddling chunk may reach into
-	// adjacent spans when being completed from local data.
-	maxNeighbourSpans = 2
+	// windowSize is the deflate LZ77 window a block boundary needs.
+	windowSize = 32 * 1024
+	// maxFetchUncompressed bounds one inflate buffer. Ranges larger than
+	// this are split.
+	maxFetchUncompressed = 4 << 20
+	// maxConcurrentFetches bounds inflate buffers daemon-wide.
+	maxConcurrentFetches = 8
+	// defaultCoalesceBytes is the compressed gap below which two needed
+	// block ranges are fetched as one request.
+	defaultCoalesceBytes = 128 << 10
 )
+
+// fetchSem bounds the number of chunk fetches (and their buffers) in flight
+// across all layers.
+var fetchSem = make(chan struct{}, maxConcurrentFetches)
+
+// ErrChunkDigestMismatch is returned when bytes fetched from the registry do
+// not hash to the digest the chunk index promises.
+var ErrChunkDigestMismatch = errors.New("cas: fetched chunk does not match index digest")
 
 type casAttachment struct {
 	index    *cas.Index
 	store    *cas.Store
 	pub      *cas.Publisher
 	layerKey string
-	sem      chan struct{}
-	// inflight marks spans with a publication scheduled or running.
-	inflight []atomic.Bool
+	coalesce uint64
+
 	// refs counts users of the index: one for the span manager plus one per
-	// publication goroutine. The last one out unmaps the index, so Close
-	// never blocks on background work and never unmaps under a reader.
+	// operation in flight. The last one out unmaps the index.
 	refs    atomic.Int64
 	closing atomic.Bool
+
+	// inflight deduplicates concurrent fetches of the same chunk and keeps
+	// freshly fetched bytes reachable until the store has them, so a
+	// sequential read does not refetch a chunk whose publish is still queued.
+	mu       sync.Mutex
+	inflight map[uint32]*chunkCall
+	// recentRanges holds the tail of the last inflated range. Chunk
+	// boundaries fall mid-block, so consecutive fetches (the background
+	// fetcher walking spans, a file read sequentially) would otherwise fetch
+	// and inflate the shared block twice. Bounded to maxRecentTail bytes so
+	// the per-layer heap cost is a block, not a span.
+	recentRanges []fetchRange
+}
+
+// maxRecentTail bounds the inflated bytes kept for reuse per layer.
+const maxRecentTail = 256 << 10
+
+type chunkCall struct {
+	done chan struct{}
+	data []byte
+	err  error
 }
 
 func (c *casAttachment) acquire() bool {
@@ -101,7 +143,7 @@ func (m *SpanManager) AttachCAS(index *cas.Index, store *cas.Store, pub *cas.Pub
 	if index == nil || store == nil || pub == nil {
 		return errors.New("cas: index, store and publisher are required")
 	}
-	if m.cas != nil {
+	if m.cas.Load() != nil {
 		return errors.New("cas: already attached")
 	}
 	if index.LayerDigest() != "" && index.LayerDigest() != m.layerSha {
@@ -115,27 +157,27 @@ func (m *SpanManager) AttachCAS(index *cas.Index, store *cas.Store, pub *cas.Pub
 	if err := store.Pin(layerKey, digests); err != nil {
 		return err
 	}
-	m.cas = &casAttachment{
+	c := &casAttachment{
 		index:    index,
 		store:    store,
 		pub:      pub,
 		layerKey: layerKey,
-		sem:      make(chan struct{}, maxConcurrentPublish),
-		inflight: make([]atomic.Bool, len(m.spans)),
+		coalesce: defaultCoalesceBytes,
+		inflight: make(map[uint32]*chunkCall),
 	}
-	m.cas.refs.Store(1)
+	c.refs.Store(1)
+	m.cas.Store(c)
 	return nil
 }
 
 // CASAttached reports whether a chunk index is attached.
-func (m *SpanManager) CASAttached() bool { return m.cas != nil }
+func (m *SpanManager) CASAttached() bool { return m.cas.Load() != nil }
 
 func (m *SpanManager) closeCAS() {
-	c := m.cas
+	c := m.cas.Swap(nil)
 	if c == nil {
 		return
 	}
-	m.cas = nil
 	c.closing.Store(true)
 	if err := c.store.Unpin(c.layerKey); err != nil && !errors.Is(err, cas.ErrClosed) {
 		log.L.WithError(err).Warnf("cas: unpin layer %s", c.layerKey)
@@ -143,42 +185,38 @@ func (m *SpanManager) closeCAS() {
 	c.release()
 }
 
-// getContentsCAS serves [start, end) from resident chunks where possible and
-// from spans otherwise.
+// segSource is where one segment of a read is served from.
+type segSource struct {
+	seg    cas.Segment
+	lo, hi compression.Offset // clipped to the request
+	handle *cas.Handle        // resident chunk
+	data   []byte             // freshly fetched chunk (whole chunk)
+}
+
+// getContentsCAS serves [start, end) from index meta bytes, resident chunks
+// and block-granular fetches; on any failure the range falls back to spans.
 func (m *SpanManager) getContentsCAS(c *casAttachment, start, end compression.Offset) (io.ReadCloser, error) {
 	first, last, covered := c.index.Range(uint64(start), uint64(end))
 	if !covered {
 		commonmetrics.IncOperationCount(commonmetrics.CASFallbackCount, m.layerSha)
 		return m.getContentsFromSpans(start, end)
 	}
+	if !c.acquire() {
+		return m.getContentsFromSpans(start, end)
+	}
+	defer c.release()
 
-	var (
-		readers  []io.ReadCloser
-		missLo   compression.Offset
-		missHi   compression.Offset
-		inMiss   bool
-		hitBytes int64
-	)
+	sources := make([]segSource, 0, last-first)
+	var missing []uint32
+	seenMissing := map[uint32]struct{}{}
 	closeAll := func() {
-		for _, r := range readers {
-			r.Close()
+		for _, s := range sources {
+			if s.handle != nil {
+				s.handle.Close()
+			}
 		}
 	}
-	flushMiss := func() error {
-		if !inMiss {
-			return nil
-		}
-		rc, err := m.getContentsFromSpans(missLo, missHi)
-		if err != nil {
-			return err
-		}
-		readers = append(readers, rc)
-		commonmetrics.AddBytesCount(commonmetrics.CASBytesMiss, m.layerSha, int64(missHi-missLo))
-		m.schedulePublish(c, missLo, missHi)
-		inMiss = false
-		return nil
-	}
-
+	var hitBytes, missBytes int64
 	for i := first; i < last; i++ {
 		seg := c.index.Segment(i)
 		lo, hi := compression.Offset(seg.UOff), compression.Offset(seg.End())
@@ -191,30 +229,57 @@ func (m *SpanManager) getContentsCAS(c *casAttachment, start, end compression.Of
 		if hi <= lo {
 			continue
 		}
-		ch := c.index.Chunk(uint64(seg.Chunk))
-		f, err := c.store.Open(ch.Digest)
-		if err != nil {
-			if !inMiss {
-				missLo, inMiss = lo, true
+		src := segSource{seg: seg, lo: lo, hi: hi}
+		if !seg.IsMeta() {
+			ch := c.index.Chunk(uint64(seg.Chunk))
+			if h, err := c.store.Open(ch.Digest); err == nil {
+				src.handle = h
+				hitBytes += int64(hi - lo)
+			} else if data := c.recent(seg.Chunk); data != nil {
+				src.data = data
+				hitBytes += int64(hi - lo)
+			} else {
+				if _, ok := seenMissing[seg.Chunk]; !ok {
+					seenMissing[seg.Chunk] = struct{}{}
+					missing = append(missing, seg.Chunk)
+				}
+				missBytes += int64(hi - lo)
 			}
-			missHi = hi
-			continue
 		}
-		if err := flushMiss(); err != nil {
-			f.Close()
-			closeAll()
-			return nil, err
-		}
-		off := int64(seg.COff) + int64(lo-compression.Offset(seg.UOff))
-		readers = append(readers, ioutils.NewSectionReadCloser(io.NewSectionReader(f, off, int64(hi-lo)), f))
-		hitBytes += int64(hi - lo)
+		sources = append(sources, src)
 	}
-	if err := flushMiss(); err != nil {
-		closeAll()
-		return nil, err
+	if len(missing) > 0 {
+		fetched, err := m.fetchChunks(c, missing)
+		if err != nil {
+			closeAll()
+			log.L.WithError(err).Debugf("cas: chunk fetch for [%d,%d) failed; using span path", start, end)
+			commonmetrics.IncOperationCount(commonmetrics.CASFallbackCount, m.layerSha)
+			return m.getContentsFromSpans(start, end)
+		}
+		for i := range sources {
+			if sources[i].handle == nil && sources[i].data == nil && !sources[i].seg.IsMeta() {
+				sources[i].data = fetched[sources[i].seg.Chunk]
+			}
+		}
 	}
 	if hitBytes > 0 {
 		commonmetrics.AddBytesCount(commonmetrics.CASBytesHit, m.layerSha, hitBytes)
+	}
+	if missBytes > 0 {
+		commonmetrics.AddBytesCount(commonmetrics.CASBytesMiss, m.layerSha, missBytes)
+	}
+	readers := make([]io.ReadCloser, 0, len(sources))
+	for _, s := range sources {
+		off := int64(s.seg.COff) + int64(s.lo-compression.Offset(s.seg.UOff))
+		n := int64(s.hi - s.lo)
+		switch {
+		case s.seg.IsMeta():
+			readers = append(readers, io.NopCloser(bytes.NewReader(c.index.Meta(uint32(off), uint32(n)))))
+		case s.handle != nil:
+			readers = append(readers, ioutils.NewSectionReadCloser(io.NewSectionReader(s.handle, off, n), s.handle))
+		default:
+			readers = append(readers, io.NopCloser(bytes.NewReader(s.data[off:off+n])))
+		}
 	}
 	if len(readers) == 1 {
 		return readers[0], nil
@@ -222,9 +287,28 @@ func (m *SpanManager) getContentsCAS(c *casAttachment, start, end compression.Of
 	return ioutils.NewMultiReadCloser(readers), nil
 }
 
+// recent returns the bytes of a chunk fetched moments ago whose publish has
+// not landed yet, or nil.
+func (c *casAttachment) recent(id uint32) []byte {
+	c.mu.Lock()
+	call := c.inflight[id]
+	c.mu.Unlock()
+	if call == nil {
+		return nil
+	}
+	select {
+	case <-call.done:
+		if call.err == nil {
+			return call.data
+		}
+	default:
+	}
+	return nil
+}
+
 // readChunkedSpan serves [offset, offset+size) of a span in the `chunked`
-// state straight from chunk files. Any miss is reported so the caller can
-// demote the span and refetch it.
+// state straight from chunk files and index meta. Any miss is reported so the
+// caller can demote the span and refetch it.
 func (m *SpanManager) readChunkedSpan(c *casAttachment, s *span, offset, size compression.Offset) (io.ReadCloser, error) {
 	start := s.startUncompOffset + offset
 	end := start + size
@@ -245,8 +329,14 @@ func (m *SpanManager) readChunkedSpan(c *casAttachment, s *span, offset, size co
 		if hi <= lo {
 			continue
 		}
+		off := int64(seg.COff) + int64(lo-compression.Offset(seg.UOff))
+		n := int64(hi - lo)
+		if seg.IsMeta() {
+			readers = append(readers, io.NopCloser(bytes.NewReader(c.index.Meta(uint32(off), uint32(n)))))
+			continue
+		}
 		ch := c.index.Chunk(uint64(seg.Chunk))
-		f, err := c.store.Open(ch.Digest)
+		h, err := c.store.Open(ch.Digest)
 		if err != nil {
 			for _, r := range readers {
 				r.Close()
@@ -254,8 +344,7 @@ func (m *SpanManager) readChunkedSpan(c *casAttachment, s *span, offset, size co
 			commonmetrics.IncOperationCount(commonmetrics.CASChunkCorruptCount, m.layerSha)
 			return nil, fmt.Errorf("cas: chunk %s of chunked span %d missing: %w", ch.Hex(), s.id, err)
 		}
-		off := int64(seg.COff) + int64(lo-compression.Offset(seg.UOff))
-		readers = append(readers, ioutils.NewSectionReadCloser(io.NewSectionReader(f, off, int64(hi-lo)), f))
+		readers = append(readers, ioutils.NewSectionReadCloser(io.NewSectionReader(h, off, n), h))
 	}
 	if len(readers) == 1 {
 		return readers[0], nil
@@ -263,270 +352,386 @@ func (m *SpanManager) readChunkedSpan(c *casAttachment, s *span, offset, size co
 	return ioutils.NewMultiReadCloser(readers), nil
 }
 
-// allChunksResident reports whether every chunk overlapping the span is in
-// the store (as a hint; only Open is race-free, but pinned chunks cannot be
-// evicted, so for an attached layer the hint is reliable).
-func (m *SpanManager) allChunksResident(c *casAttachment, s *span) bool {
-	if s.endUncompOffset <= s.startUncompOffset {
-		return true
-	}
-	// Header/padding gaps inside a span are fine: they are never read. What
-	// matters is that every segment in the span has its chunk resident.
-	first, last, _ := c.index.Range(uint64(s.startUncompOffset), uint64(s.endUncompOffset))
-	ok := true
-	var prev uint32
-	seen := false
+// missingChunks returns the distinct chunks overlapping [lo, hi) that are
+// not resident, in offset order.
+func (m *SpanManager) missingChunks(c *casAttachment, lo, hi uint64) []uint32 {
+	first, last, _ := c.index.Range(lo, hi)
+	var out []uint32
+	seen := map[uint32]struct{}{}
 	for i := first; i < last; i++ {
 		seg := c.index.Segment(i)
-		if seen && seg.Chunk == prev {
+		if seg.IsMeta() {
 			continue
 		}
-		seen, prev = true, seg.Chunk
+		if _, ok := seen[seg.Chunk]; ok {
+			continue
+		}
+		seen[seg.Chunk] = struct{}{}
 		if !c.store.Has(c.index.Chunk(uint64(seg.Chunk)).Digest) {
-			ok = false
-			break
+			out = append(out, seg.Chunk)
 		}
 	}
-	return ok
+	return out
 }
 
-// schedulePublish asks for every span covering [lo, hi) to be chunked and
-// published in the background, bounded by maxConcurrentPublish.
-func (m *SpanManager) schedulePublish(c *casAttachment, lo, hi compression.Offset) {
-	if hi <= lo {
-		return
-	}
-	spanStart := m.zinfo.UncompressedOffsetToSpanID(lo)
-	spanEnd := m.zinfo.UncompressedOffsetToSpanID(hi - 1)
-	for id := spanStart; id <= spanEnd; id++ {
-		if int(id) >= len(c.inflight) || !c.inflight[id].CompareAndSwap(false, true) {
+type chunkWait struct {
+	id   uint32
+	call *chunkCall
+}
+
+// fetchChunks obtains the bytes of the given chunks from the registry (or
+// from a concurrent fetch of the same chunk), verifies and publishes them.
+func (m *SpanManager) fetchChunks(c *casAttachment, ids []uint32) (map[uint32][]byte, error) {
+	out := make(map[uint32][]byte, len(ids))
+	var mine []uint32
+	var waits []chunkWait
+	c.mu.Lock()
+	for _, id := range ids {
+		if call, ok := c.inflight[id]; ok {
+			waits = append(waits, chunkWait{id, call})
 			continue
 		}
-		if !c.acquire() {
-			c.inflight[id].Store(false)
-			continue
-		}
-		go func(id compression.SpanID) {
-			defer c.release()
-			c.sem <- struct{}{}
-			defer func() {
-				<-c.sem
-				c.inflight[id].Store(false)
-			}()
-			if c.closing.Load() {
-				return
-			}
-			m.publishSpan(c, id)
-		}(id)
+		c.inflight[id] = &chunkCall{done: make(chan struct{})}
+		mine = append(mine, id)
 	}
-}
+	c.mu.Unlock()
 
-// readLocalSpan returns the uncompressed bytes of a span if they can be
-// produced without any registry access (state uncompressed or fetched).
-func (m *SpanManager) readLocalSpan(s *span) ([]byte, bool) {
-	if s.checkState(uncompressed) {
-		rc, err := m.getSpanFromCache(s.id, 0, s.endUncompOffset-s.startUncompOffset)
-		if err != nil {
-			return nil, false
-		}
-		defer rc.Close()
-		buf, err := io.ReadAll(rc)
-		return buf, err == nil
-	}
-	if !s.checkState(fetched) {
-		return nil, false
-	}
-	// The fetched -> uncompressed upgrade rewrites the cache file under
-	// s.mu; hold it so we read a consistent representation.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	switch {
-	case s.checkState(uncompressed):
-		rc, err := m.getSpanFromCache(s.id, 0, s.endUncompOffset-s.startUncompOffset)
-		if err != nil {
-			return nil, false
-		}
-		defer rc.Close()
-		buf, err := io.ReadAll(rc)
-		return buf, err == nil
-	case s.checkState(fetched):
-		rc, err := m.getSpanFromCache(s.id, 0, s.endCompOffset-s.startCompOffset)
-		if err != nil {
-			return nil, false
-		}
-		defer rc.Close()
-		comp, err := io.ReadAll(rc)
-		if err != nil {
-			return nil, false
-		}
-		buf, err := m.uncompressSpan(s, comp)
-		return buf, err == nil
-	}
-	return nil, false
-}
-
-// publishSpan cuts every chunk overlapping the span out of local data and
-// hands the ones that could be completed to the publisher. When all chunks
-// of the span are resident afterwards, the span is released to the store.
-func (m *SpanManager) publishSpan(c *casAttachment, id compression.SpanID) {
-	s := m.spans[id]
-	if s.checkState(chunked) {
-		return
-	}
-	if m.allChunksResident(c, s) {
-		m.releaseSpan(c, s)
-		return
-	}
-	buf, ok := m.readLocalSpan(s)
-	if !ok {
-		return
-	}
-	spanLo, spanHi := uint64(s.startUncompOffset), uint64(s.endUncompOffset)
-	first, last, _ := c.index.Range(spanLo, spanHi)
-
-	neighbours := map[compression.SpanID][]byte{id: buf}
-	// bytesFor copies [lo, hi) of the uncompressed tar into dst using local
-	// data only: this span's buffer, a neighbour's per-layer cached copy, or
-	// a neighbour's resident chunks. It reports false if a needed span is
-	// not local.
-	bytesFor := func(dst []byte, lo, hi uint64) bool {
-		for lo < hi {
-			sid := m.zinfo.UncompressedOffsetToSpanID(compression.Offset(lo))
-			if sid > id+maxNeighbourSpans || sid+maxNeighbourSpans < id {
-				return false
+	var firstErr error
+	if len(mine) > 0 {
+		results, err := m.fetchChunkSet(c, mine)
+		firstErr = err
+		for _, id := range mine {
+			c.mu.Lock()
+			call := c.inflight[id]
+			c.mu.Unlock()
+			call.err = err
+			if err == nil {
+				call.data = results[id]
+				out[id] = results[id]
 			}
-			ns := m.spans[sid]
-			n := uint64(ns.endUncompOffset) - lo
-			if n > hi-lo {
-				n = hi - lo
-			}
-			if ns.checkState(chunked) {
-				rc, err := m.readChunkedSpan(c, ns, compression.Offset(lo-uint64(ns.startUncompOffset)), compression.Offset(n))
-				if err != nil {
-					return false
-				}
-				_, err = io.ReadFull(rc, dst[:n])
-				rc.Close()
-				if err != nil {
-					return false
-				}
+			close(call.done)
+			if err == nil {
+				m.publishChunk(c, id, results[id])
 			} else {
-				nb, ok := neighbours[sid]
-				if !ok {
-					nb, ok = m.readLocalSpan(ns)
-					if !ok {
-						return false
-					}
-					neighbours[sid] = nb
-				}
-				off := lo - uint64(ns.startUncompOffset)
-				if off+n > uint64(len(nb)) {
-					return false
-				}
-				copy(dst, nb[off:off+n])
+				c.forget(id)
 			}
-			dst = dst[n:]
-			lo += n
 		}
-		return true
+	}
+	for _, w := range waits {
+		<-w.call.done
+		if w.call.err != nil {
+			if firstErr == nil {
+				firstErr = w.call.err
+			}
+			continue
+		}
+		out[w.id] = w.call.data
+	}
+	return out, firstErr
+}
+
+func (c *casAttachment) forget(id uint32) {
+	c.mu.Lock()
+	delete(c.inflight, id)
+	c.mu.Unlock()
+}
+
+// publishChunk hands verified bytes to the publisher; the in-flight entry is
+// dropped once the store has them (or the publish failed).
+func (m *SpanManager) publishChunk(c *casAttachment, id uint32, data []byte) {
+	ch := c.index.Chunk(uint64(id))
+	err := c.pub.Submit(ch.Digest, data, func(err error) {
+		if err != nil && !errors.Is(err, cas.ErrClosed) {
+			log.L.WithError(err).Debugf("cas: publish %s", ch.Hex())
+		}
+		c.forget(id)
+	})
+	if err != nil {
+		commonmetrics.IncOperationCount(commonmetrics.CASChunkDroppedCount, m.layerSha)
+		c.forget(id)
+		return
+	}
+	commonmetrics.IncOperationCount(commonmetrics.CASChunkPublishCount, m.layerSha)
+}
+
+// urange is a half-open uncompressed range.
+type urange struct{ lo, hi uint64 }
+
+// fetchRange is one registry request: compressed [cs, ce) inflating to
+// uncompressed [us, ue).
+type fetchRange struct {
+	cs, ce, us, ue uint64
+	bits           uint8
+	out            []byte
+}
+
+// fetchChunkSet fetches, inflates, verifies and returns the given chunks.
+func (m *SpanManager) fetchChunkSet(c *casAttachment, ids []uint32) (map[uint32][]byte, error) {
+	// 1. tar ranges the chunks occupy
+	var need []urange
+	segsOf := make(map[uint32][]cas.Segment, len(ids))
+	for _, id := range ids {
+		segs := c.index.ChunkSegments(id, nil)
+		segsOf[id] = segs
+		for _, s := range segs {
+			need = append(need, urange{s.UOff, s.End()})
+		}
+	}
+	sort.Slice(need, func(i, j int) bool { return need[i].lo < need[j].lo })
+	merged := need[:0]
+	for _, r := range need {
+		if len(merged) > 0 && r.lo <= merged[len(merged)-1].hi {
+			if r.hi > merged[len(merged)-1].hi {
+				merged[len(merged)-1].hi = r.hi
+			}
+			continue
+		}
+		merged = append(merged, r)
 	}
 
-	var wg sync.WaitGroup
-	var failed atomic.Bool
-	var segs []cas.Segment
-	var prev uint32
-	seen := false
-	for i := first; i < last; i++ {
-		seg := c.index.Segment(i)
-		if seen && seg.Chunk == prev {
+	// 2. block ranges covering them, minus what a recent fetch already
+	// inflated, coalesced across small compressed gaps
+	if !c.index.LayerUncompressed() && c.index.NumBlocks() == 0 {
+		return nil, errors.New("cas: layer has no block table")
+	}
+	c.mu.Lock()
+	avail := append([]fetchRange{}, c.recentRanges...)
+	c.mu.Unlock()
+	var ranges []fetchRange
+	for _, r := range merged {
+		// trim the part a recent range already holds
+		for _, rr := range avail {
+			if r.lo >= rr.us && r.lo < rr.ue {
+				r.lo = rr.ue
+			}
+			if r.hi > rr.us && r.hi <= rr.ue {
+				r.hi = rr.us
+			}
+		}
+		if r.hi <= r.lo {
 			continue
 		}
-		seen, prev = true, seg.Chunk
-		ch := c.index.Chunk(uint64(seg.Chunk))
-		if c.store.Has(ch.Digest) {
-			continue
+		var fr fetchRange
+		if c.index.LayerUncompressed() {
+			fr = fetchRange{cs: r.lo, ce: r.hi, us: r.lo, ue: r.hi}
+		} else {
+			b0, _ := c.index.BlockContaining(r.lo)
+			b1, _ := c.index.BlockContaining(r.hi - 1)
+			cs, ce, us, ue := c.index.BlockRange(b0, b1)
+			fr = fetchRange{cs: cs, ce: ce, us: us, ue: ue, bits: c.index.Block(b0).Bits}
 		}
+		if n := len(ranges); n > 0 {
+			prev := &ranges[n-1]
+			if fr.us >= prev.us && fr.cs < prev.ce+c.coalesce && fr.ue-prev.us <= maxFetchUncompressed {
+				if fr.ce > prev.ce {
+					prev.ce = fr.ce
+				}
+				if fr.ue > prev.ue {
+					prev.ue = fr.ue
+				}
+				continue
+			}
+		}
+		ranges = append(ranges, fr)
+	}
+
+	// 3. fetch and inflate, bounded daemon-wide
+	fetchSem <- struct{}{}
+	defer func() { <-fetchSem }()
+	for i := range ranges {
+		fr := &ranges[i]
+		if err := m.fetchAndInflate(c, fr, avail); err != nil {
+			return nil, err
+		}
+		avail = append(avail, *fr)
+	}
+	ranges = avail
+	if last := ranges[len(ranges)-1]; last.ue > last.us {
+		// keep the tail of the last range: the last block (shared with the
+		// next chunk) plus enough history for the next block's window
+		n := last.ue - last.us
+		if n > maxRecentTail {
+			n = maxRecentTail
+		}
+		tail := fetchRange{us: last.ue - n, ue: last.ue, out: append([]byte{}, last.out[last.ue-last.us-n:]...)}
+		c.mu.Lock()
+		c.recentRanges = []fetchRange{tail}
+		c.mu.Unlock()
+	}
+
+	// 4. assemble and verify chunks
+	out := make(map[uint32][]byte, len(ids))
+	for _, id := range ids {
+		ch := c.index.Chunk(uint64(id))
 		data := make([]byte, ch.Size)
-		complete := true
-		segs = c.index.ChunkSegments(seg.Chunk, segs[:0])
-		for _, sj := range segs {
-			if !bytesFor(data[sj.COff:sj.COff+sj.Len], sj.UOff, sj.End()) {
-				complete = false
+		for _, s := range segsOf[id] {
+			if !copyFromRanges(ranges, data[s.COff:s.COff+s.Len], s.UOff) {
+				return nil, fmt.Errorf("cas: internal: segment at %d not covered by fetched ranges", s.UOff)
+			}
+		}
+		if sha256.Sum256(data) != ch.Digest {
+			commonmetrics.IncOperationCount(commonmetrics.CASChunkDigestMismatchCount, m.layerSha)
+			return nil, fmt.Errorf("%w: chunk %s", ErrChunkDigestMismatch, ch.Hex())
+		}
+		out[id] = data
+	}
+	return out, nil
+}
+
+func copyFromRanges(ranges []fetchRange, dst []byte, uoff uint64) bool {
+	for len(dst) > 0 {
+		found := false
+		for i := range ranges {
+			fr := &ranges[i]
+			if uoff >= fr.us && uoff < fr.ue {
+				n := copy(dst, fr.out[uoff-fr.us:])
+				dst = dst[n:]
+				uoff += uint64(n)
+				found = true
 				break
 			}
 		}
-		if !complete {
-			commonmetrics.IncOperationCount(commonmetrics.CASChunkDeferredCount, m.layerSha)
-			continue
-		}
-		wg.Add(1)
-		err := c.pub.Submit(ch.Digest, data, func(err error) {
-			if err != nil {
-				failed.Store(true)
-			}
-			wg.Done()
-		})
-		if err != nil {
-			wg.Done()
-			commonmetrics.IncOperationCount(commonmetrics.CASChunkDroppedCount, m.layerSha)
-			failed.Store(true)
-		} else {
-			commonmetrics.IncOperationCount(commonmetrics.CASChunkPublishCount, m.layerSha)
+		if !found {
+			return false
 		}
 	}
-	// Release the span buffer before waiting on disk writes.
-	buf, neighbours = nil, nil
-	wg.Wait()
-	if failed.Load() {
-		return
-	}
-	if m.allChunksResident(c, s) {
-		m.releaseSpan(c, s)
-	}
-	// A chunk straddling into a neighbour may have been the neighbour's last
-	// missing piece; give it the chance to release its copy too.
-	for _, nid := range []compression.SpanID{id - 1, id + 1} {
-		if nid < 0 || int(nid) >= len(m.spans) || nid == id {
-			continue
-		}
-		ns := m.spans[nid]
-		if (ns.checkState(uncompressed) || ns.checkState(fetched)) && m.allChunksResident(c, ns) {
-			m.releaseSpan(c, ns)
-		}
-	}
-}
-
-// releaseSpan deletes the per-layer copy of a span whose bytes are all held
-// by resident (pinned) chunks and marks it chunked.
-func (m *SpanManager) releaseSpan(c *casAttachment, s *span) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.checkState(uncompressed) && !s.checkState(fetched) {
-		return
-	}
-	if !m.allChunksResident(c, s) {
-		return
-	}
-	if err := m.cache.Remove(fmt.Sprintf("%d", s.id)); err != nil {
-		log.L.WithError(err).Debugf("cas: release span %d", s.id)
-		return
-	}
-	if err := s.setState(chunked); err != nil {
-		log.L.WithError(err).Debugf("cas: release span %d", s.id)
-		return
-	}
-	commonmetrics.IncOperationCount(commonmetrics.CASSpanReleasedCount, m.layerSha)
-}
-
-// markChunkedIfResident lets the background fetcher skip a span whose chunks
-// are all resident. Caller must hold s.mu and have verified state.
-func (m *SpanManager) markChunkedIfResident(c *casAttachment, s *span) bool {
-	if !m.allChunksResident(c, s) {
-		return false
-	}
-	if err := s.setState(chunked); err != nil {
-		return false
-	}
-	commonmetrics.IncOperationCount(commonmetrics.CASBackgroundFetchSkippedCount, m.layerSha)
 	return true
+}
+
+// fetchAndInflate fills fr.out. The window comes, in order of preference,
+// from already inflated ranges, from resident chunks and index meta, or,
+// failing that, from the zTOC checkpoint of the span (which stores its own
+// window) at the cost of fetching from the span start.
+func (m *SpanManager) fetchAndInflate(c *casAttachment, fr *fetchRange, avail []fetchRange) error {
+	if c.index.LayerUncompressed() {
+		buf := make([]byte, fr.ce-fr.cs)
+		if err := m.readCompressed(buf, fr.cs); err != nil {
+			return err
+		}
+		fr.out = buf
+		return nil
+	}
+	if dict, ok := m.windowFor(c, fr.us, avail); ok {
+		comp := make([]byte, fr.ce-fr.cs)
+		if err := m.readCompressed(comp, fr.cs); err != nil {
+			return err
+		}
+		out, err := compression.InflateWithDictionary(comp, fr.bits, dict, int(fr.ue-fr.us))
+		if err == nil {
+			fr.out = out
+			return nil
+		}
+		log.L.WithError(err).Debugf("cas: block inflate at %d failed; using checkpoint", fr.us)
+	}
+	// checkpoint path: fetch from the span start, extract with the stored window
+	commonmetrics.IncOperationCount(commonmetrics.CASWindowFallbackCount, m.layerSha)
+	spanID := m.zinfo.UncompressedOffsetToSpanID(compression.Offset(fr.us))
+	s := m.spans[spanID]
+	cs := uint64(s.startCompOffset)
+	if cs > fr.cs {
+		cs = fr.cs
+	}
+	comp := make([]byte, fr.ce-cs)
+	if err := m.readCompressed(comp, cs); err != nil {
+		return err
+	}
+	out, err := m.zinfo.ExtractDataFromBuffer(comp, compression.Offset(fr.ue-fr.us), compression.Offset(fr.us), spanID)
+	if err != nil {
+		return err
+	}
+	fr.out = out
+	return nil
+}
+
+// readCompressed reads compressed layer bytes at off, counting registry
+// traffic.
+func (m *SpanManager) readCompressed(buf []byte, off uint64) error {
+	n, err := m.r.ReadAt(buf, int64(off))
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if n != len(buf) {
+		return fmt.Errorf("cas: short read of compressed range at %d: %d of %d", off, n, len(buf))
+	}
+	commonmetrics.AddBytesCount(commonmetrics.CASRegistryBytesFetched, m.layerSha, int64(len(buf)))
+	commonmetrics.IncOperationCount(commonmetrics.CASRangeRequestCount, m.layerSha)
+	return nil
+}
+
+// windowFor assembles the 32 KiB of uncompressed bytes preceding us from
+// local data. ok is false if any byte is unavailable.
+func (m *SpanManager) windowFor(c *casAttachment, us uint64, avail []fetchRange) ([]byte, bool) {
+	if us == 0 {
+		return nil, true
+	}
+	lo := uint64(0)
+	if us > windowSize {
+		lo = us - windowSize
+	}
+	dict := make([]byte, us-lo)
+	pos := lo
+	for pos < us {
+		fromRange := false
+		for i := range avail {
+			rr := &avail[i]
+			if pos >= rr.us && pos < rr.ue {
+				n := uint64(copy(dict[pos-lo:], rr.out[pos-rr.us:]))
+				pos += n
+				fromRange = true
+				break
+			}
+		}
+		if fromRange {
+			continue
+		}
+		first, last, covered := c.index.Range(pos, pos+1)
+		if !covered || first >= last {
+			return nil, false
+		}
+		seg := c.index.Segment(first)
+		n := seg.End() - pos
+		if n > us-pos {
+			n = us - pos
+		}
+		off := int64(seg.COff) + int64(pos-seg.UOff)
+		if seg.IsMeta() {
+			copy(dict[pos-lo:], c.index.Meta(uint32(off), uint32(n)))
+		} else {
+			ch := c.index.Chunk(uint64(seg.Chunk))
+			if data := c.recent(seg.Chunk); data != nil {
+				copy(dict[pos-lo:], data[off:off+int64(n)])
+			} else {
+				h, err := c.store.Open(ch.Digest)
+				if err != nil {
+					return nil, false
+				}
+				_, err = h.ReadAt(dict[pos-lo:pos-lo+n], off)
+				h.Close()
+				if err != nil {
+					return nil, false
+				}
+			}
+		}
+		pos += n
+	}
+	return dict, true
+}
+
+// fetchSpanChunks fetches every non-resident chunk overlapping the span and
+// marks it chunked. Used by the background fetcher and prefetch. Caller
+// holds s.mu and has verified the span is unrequested.
+func (m *SpanManager) fetchSpanChunks(c *casAttachment, s *span) error {
+	if !c.acquire() {
+		return errors.New("cas: attachment closing")
+	}
+	defer c.release()
+	ids := m.missingChunks(c, uint64(s.startUncompOffset), uint64(s.endUncompOffset))
+	if len(ids) > 0 {
+		if _, err := m.fetchChunks(c, ids); err != nil {
+			return err
+		}
+	} else {
+		commonmetrics.IncOperationCount(commonmetrics.CASBackgroundFetchSkippedCount, m.layerSha)
+	}
+	return s.setState(chunked)
 }

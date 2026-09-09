@@ -78,29 +78,55 @@ type FSConfig struct {
 type CASConfig struct {
 	// Enable turns the chunk cache on. Off, no code path changes. On, layers
 	// whose SOCI index carries a chunk index (built with `soci create
-	// --chunk-index`) serve reads from resident chunks before touching spans.
+	// --chunk-index`) serve reads from resident chunks before touching the
+	// registry, and fetch missing bytes at deflate-block granularity.
 	Enable bool `toml:"enable"`
 
-	// MaxBytes is the hard cap on bytes kept in the store. 0 means chunks are
-	// deleted as soon as no mounted layer references them, which is exactly
-	// the lifecycle of today's per-layer span cache, plus deduplication
-	// across concurrently mounted layers. A positive value retains
-	// unreferenced chunks (for warm starts of related images) until the cap
-	// is hit; eviction is then synchronous and deterministic. There is no
-	// time-based expiry.
+	// Retention selects when chunks stop being kept:
+	//   "mount":    a chunk is deleted as soon as no mounted layer references
+	//               it. Exactly the lifecycle of today's per-layer span cache,
+	//               plus deduplication across concurrently mounted layers.
+	//   "snapshot": a chunk is kept while any snapshot on the node references
+	//               a layer whose index references it, and deleted when
+	//               containerd removes the last such snapshot (the boundary
+	//               kubelet image GC drives). Requires max_bytes.
+	// Never by time.
+	Retention string `toml:"retention"`
+
+	// MaxBytes caps the retained tier: chunks referenced only by unmounted
+	// snapshots. Pinned chunks (referenced by a mounted layer) are bounded by
+	// what is mounted, as the span cache is today, and never count against
+	// it. Crossing the cap evicts synchronously, least-shared and
+	// oldest-released first, down to LowWatermarkBytes. Required for
+	// retention = "snapshot"; ignored for "mount".
 	MaxBytes int64 `toml:"max_bytes"`
 
-	// LowWatermarkBytes is the size the store is reduced to when MaxBytes is
-	// exceeded. 0 means 90 % of MaxBytes.
+	// LowWatermarkBytes is the size the retained tier is reduced to when
+	// MaxBytes is exceeded. 0 means 90 % of MaxBytes.
 	LowWatermarkBytes int64 `toml:"low_watermark_bytes"`
+
+	// NamespaceScoped keeps one store per containerd namespace, mirroring
+	// containerd's content isolation: chunks are never shared, or observable,
+	// across namespaces. Off, every namespace shares one store.
+	NamespaceScoped bool `toml:"namespace_scoped"`
 
 	// PublishWorkers is the number of goroutines writing chunks to disk.
 	PublishWorkers int `toml:"publish_workers"`
 
-	// PublishQueueBytes bounds the bytes waiting to be written. When the
-	// queue is full a chunk is simply not cached this time.
+	// PublishQueueBytes bounds the bytes waiting to be written (Go heap).
+	// When the queue is full a chunk is simply not cached this time.
 	PublishQueueBytes int64 `toml:"publish_queue_bytes"`
+
+	// MaxOpenFiles bounds the descriptor cache over chunk files.
+	MaxOpenFiles int `toml:"max_open_files"`
 }
+
+const (
+	// CASRetentionMount is the "mount" retention setting.
+	CASRetentionMount = "mount"
+	// CASRetentionSnapshot is the "snapshot" retention setting.
+	CASRetentionSnapshot = "snapshot"
+)
 
 // PrefetchConfig configures the prefetch feature for downloading specified files
 // before marking a layer download as complete.
@@ -379,17 +405,31 @@ func parseContentStoreConfig(cfg *Config) error {
 
 func parseCASConfig(cfg *Config) error {
 	c := &cfg.FSConfig.CASConfig
-	if c.MaxBytes < 0 || c.LowWatermarkBytes < 0 || c.PublishQueueBytes < 0 {
+	if c.MaxBytes < 0 || c.LowWatermarkBytes < 0 || c.PublishQueueBytes < 0 || c.MaxOpenFiles < 0 {
 		return fmt.Errorf("cas: sizes must not be negative")
 	}
 	if c.LowWatermarkBytes > c.MaxBytes {
 		return fmt.Errorf("cas: low_watermark_bytes (%d) must not exceed max_bytes (%d)", c.LowWatermarkBytes, c.MaxBytes)
+	}
+	switch c.Retention {
+	case "":
+		c.Retention = defaultCASRetention
+	case CASRetentionMount:
+	case CASRetentionSnapshot:
+		if c.MaxBytes == 0 {
+			return fmt.Errorf("cas: retention = %q requires max_bytes > 0", c.Retention)
+		}
+	default:
+		return fmt.Errorf("cas: unknown retention %q (want %q or %q)", c.Retention, CASRetentionMount, CASRetentionSnapshot)
 	}
 	if c.PublishWorkers == 0 {
 		c.PublishWorkers = defaultCASPublishWorkers
 	}
 	if c.PublishQueueBytes == 0 {
 		c.PublishQueueBytes = defaultCASPublishQueueBytes
+	}
+	if c.MaxOpenFiles == 0 {
+		c.MaxOpenFiles = defaultCASMaxOpenFiles
 	}
 	return nil
 }

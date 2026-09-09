@@ -18,7 +18,6 @@ package cas
 
 import (
 	"archive/tar"
-	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -40,26 +39,27 @@ type BuildOptions struct {
 	WholeFileMax int
 	// SmallFileMax: files smaller than this are packed together in tar order.
 	SmallFileMax int
-	// MetaExtentMax bounds the span of tar offsets one meta chunk (headers,
-	// padding) may cover. Meta bytes are sparse (a 512-byte header between
-	// two large files), so without a bound a single meta chunk could reach
-	// across tens of megabytes of payload and never be completable from the
-	// few neighbouring spans the runtime is willing to inflate. Keep it at or
-	// below the span size.
-	MetaExtentMax int
 	// LayerDigest and ZtocDigest bind the index to its sources.
 	LayerDigest digest.Digest
 	ZtocDigest  digest.Digest
+	// Blocks are the deflate block boundaries of the compressed layer (see
+	// compression.GzipBlockBoundaries). Empty for uncompressed layers and for
+	// layers where block access is unsupported; the runtime then falls back
+	// to span-granular fetches.
+	Blocks []Block
+	// CompressedSize is the size of the layer blob.
+	CompressedSize uint64
+	// LayerUncompressed marks a plain-tar layer.
+	LayerUncompressed bool
 }
 
 // DefaultBuildOptions is the measured production profile.
 func DefaultBuildOptions() BuildOptions {
 	return BuildOptions{
-		Large:         DefaultLargeParams,
-		Small:         DefaultSmallParams,
-		WholeFileMax:  1 * MiB,
-		SmallFileMax:  16 * KiB,
-		MetaExtentMax: 4 * MiB,
+		Large:        DefaultLargeParams,
+		Small:        DefaultSmallParams,
+		WholeFileMax: 1 * MiB,
+		SmallFileMax: 16 * KiB,
 	}
 }
 
@@ -77,7 +77,7 @@ func (o BuildOptions) validate() error {
 	if err := o.Small.Validate(); err != nil {
 		return err
 	}
-	if o.WholeFileMax <= 0 || o.SmallFileMax <= 0 || o.SmallFileMax > o.WholeFileMax || o.MetaExtentMax <= 0 {
+	if o.WholeFileMax <= 0 || o.SmallFileMax <= 0 || o.SmallFileMax > o.WholeFileMax {
 		return errBadParams
 	}
 	return nil
@@ -99,15 +99,9 @@ type stream struct {
 	flags  uint32
 	buf    []byte
 	pieces []piece
-	// extentMax, if non-zero, flushes the stream before adding a piece that
-	// would make the buffered pieces span more than extentMax tar bytes.
-	extentMax uint64
 }
 
 func (s *stream) add(uoff uint64, data []byte, emit func([]byte, []piece, uint32)) {
-	if s.extentMax > 0 && len(s.pieces) > 0 && uoff+uint64(len(data))-s.pieces[0].uoff > s.extentMax {
-		s.flush(emit)
-	}
 	s.pieces = append(s.pieces, piece{uoff: uoff, off: len(s.buf), n: len(data)})
 	s.buf = append(s.buf, data...)
 	for len(s.buf) >= s.params.Max {
@@ -151,14 +145,14 @@ func (s *stream) cut(n int, emit func([]byte, []piece, uint32)) {
 	s.pieces = rest
 }
 
-// Builder accumulates a Manifest from a stream of regular-file payloads.
+// Builder accumulates a Manifest from a stream of regular-file payloads and
+// the non-payload bytes between them.
 type Builder struct {
 	opts    BuildOptions
 	m       Manifest
 	ids     map[[sha256.Size]byte]uint32
 	small   stream
 	large   stream
-	meta    stream // non-payload tar bytes: headers, padding, PAX records, trailer
 	scratch []byte
 }
 
@@ -170,14 +164,16 @@ func NewBuilder(opts BuildOptions) (*Builder, error) {
 	return &Builder{
 		opts: opts,
 		m: Manifest{
-			LayerDigest: opts.LayerDigest,
-			ZtocDigest:  opts.ZtocDigest,
-			Profile:     opts.Profile(),
+			LayerDigest:       opts.LayerDigest,
+			ZtocDigest:        opts.ZtocDigest,
+			Profile:           opts.Profile(),
+			Blocks:            opts.Blocks,
+			CompressedSize:    opts.CompressedSize,
+			LayerUncompressed: opts.LayerUncompressed,
 		},
 		ids:   make(map[[sha256.Size]byte]uint32),
 		small: stream{params: opts.Small, flags: ChunkPacked},
 		large: stream{params: opts.Large, flags: ChunkCDC},
-		meta:  stream{params: opts.Small, flags: ChunkMeta, extentMax: uint64(opts.MetaExtentMax)},
 	}, nil
 }
 
@@ -209,8 +205,7 @@ func (b *Builder) AddFile(uoff uint64, size int64, r io.Reader) error {
 		return b.feed(&b.small, uoff, size, r)
 	}
 	// A large file is its own domain: close the packed stream first so a
-	// packed chunk never crosses a large file. (The meta stream keeps going
-	// across large files; its tar extent is bounded by MetaExtentMax.)
+	// packed chunk never crosses a large file.
 	b.small.flush(b.emit)
 	if size <= int64(b.opts.WholeFileMax) {
 		if cap(b.scratch) < int(size) {
@@ -228,6 +223,22 @@ func (b *Builder) AddFile(uoff uint64, size int64, r io.Reader) error {
 	}
 	b.large.flush(b.emit)
 	return nil
+}
+
+// AddMeta records a run of non-payload tar bytes (headers, padding, PAX
+// records, the end-of-archive trailer) starting at tar offset uoff. They are
+// carried verbatim in the index so header reads never need the network.
+func (b *Builder) AddMeta(uoff uint64, data []byte) {
+	for len(data) > 0 {
+		n := len(data)
+		if n > maxMetaSegment {
+			n = maxMetaSegment
+		}
+		b.m.Segments = append(b.m.Segments, Segment{UOff: uoff, Len: uint32(n), Chunk: MetaChunk, COff: uint32(len(b.m.Meta))})
+		b.m.Meta = append(b.m.Meta, data[:n]...)
+		uoff += uint64(n)
+		data = data[n:]
+	}
 }
 
 const readBlock = 1 * MiB
@@ -253,33 +264,24 @@ func (b *Builder) feed(s *stream, uoff uint64, size int64, r io.Reader) error {
 	return nil
 }
 
-// AddMeta consumes a run of non-payload tar bytes (headers, padding, PAX
-// records, the end-of-archive trailer) starting at tar offset uoff.
-func (b *Builder) AddMeta(uoff uint64, r io.Reader, size int64) error {
-	if size <= 0 {
-		return nil
-	}
-	return b.feed(&b.meta, uoff, size, r)
-}
-
 // Finish flushes pending data and returns the manifest.
-func (b *Builder) Finish() *Manifest {
+func (b *Builder) Finish(uncompressedSize uint64) *Manifest {
 	b.small.flush(b.emit)
 	b.large.flush(b.emit)
-	b.meta.flush(b.emit)
+	b.m.UncompressedSize = uncompressedSize
 	return &b.m
 }
 
 // BuildFromTar chunks an uncompressed tar stream: every regular file's
 // payload through the payload domains, and every other byte (headers,
-// padding, PAX records, trailer) through the meta domain, so the resulting
+// padding, PAX records, trailer) into the meta section, so the resulting
 // index covers the whole archive. Offsets are computed the same way the zTOC
 // builder computes FileMetadata.UncompressedOffset so the two artifacts agree
 // byte for byte.
 //
 // The tar reader consumes header bytes itself, so meta regions are recovered
-// by teeing the stream: everything the tar reader reads that is not payload is
-// meta.
+// by teeing the stream: everything the tar reader reads that is not payload
+// is meta.
 func BuildFromTar(r io.Reader, opts BuildOptions) (*Manifest, error) {
 	b, err := NewBuilder(opts)
 	if err != nil {
@@ -310,26 +312,20 @@ func BuildFromTar(r io.Reader, opts BuildOptions) (*Manifest, error) {
 			return nil, err
 		}
 	}
-	// The end-of-archive marker and the blocking padding after it are
-	// indexed too, so the index covers every byte the zTOC reports, but as
-	// their own chunk: nothing ever reads the trailer, so keeping it out of
-	// the last headers' chunk lets the spans holding those headers be
-	// released without fetching the trailer's span.
-	if err := tee.flushMetaUpTo(uint64(pt.CurrentPos())); err != nil {
-		return nil, err
-	}
-	b.meta.flush(b.emit)
+	// The end-of-archive marker and the blocking padding after it are part
+	// of the archive the zTOC reports; index them so the index covers every
+	// byte.
 	if _, err := io.Copy(io.Discard, pt); err != nil {
 		return nil, fmt.Errorf("cas: tar trailer: %w", err)
 	}
 	if err := tee.flushMetaUpTo(uint64(pt.CurrentPos())); err != nil {
 		return nil, err
 	}
-	return b.Finish(), nil
+	return b.Finish(uint64(pt.CurrentPos())), nil
 }
 
 // metaTee sees every byte of the tar as the tar reader consumes it and feeds
-// the bytes outside payload ranges to the builder's meta domain.
+// the bytes outside payload ranges to the builder's meta section.
 type metaTee struct {
 	b       *Builder
 	pos     uint64 // tar offset of the next byte the tee will see
@@ -342,12 +338,12 @@ func (t *metaTee) Write(p []byte) (int, error) {
 	n := len(p)
 	for len(p) > 0 {
 		if t.pos < t.skipTo {
-			n := uint64(len(p))
-			if t.skipTo-t.pos < n {
-				n = t.skipTo - t.pos
+			k := uint64(len(p))
+			if t.skipTo-t.pos < k {
+				k = t.skipTo - t.pos
 			}
-			p = p[n:]
-			t.pos += n
+			p = p[k:]
+			t.pos += k
 			continue
 		}
 		if len(t.pending) == 0 {
@@ -375,9 +371,7 @@ func (t *metaTee) flushMetaUpTo(off uint64) error {
 	if end := t.pendAt + uint64(len(t.pending)); end != off {
 		return fmt.Errorf("cas: meta bytes [%d,%d) do not end at %d", t.pendAt, end, off)
 	}
-	if err := t.b.AddMeta(t.pendAt, bytes.NewReader(t.pending), int64(len(t.pending))); err != nil {
-		return err
-	}
+	t.b.AddMeta(t.pendAt, t.pending)
 	t.pending = t.pending[:0]
 	return nil
 }

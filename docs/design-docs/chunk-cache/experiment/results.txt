@@ -109,3 +109,10 @@ library/node:22.20.0-bookworm-slim                 226.4                        
 library/redis:8.0.3                                127.9                        62.98
 library/postgres:17.6                              453.3                         0.57
 library/traefik:v3.4.1                             224.0                         0.02
+### Block-granular fetch bound (blockskip.py), after the structural fix: headers carried in the index, misses fetched per deflate block
+library/python:3.12.11-slim-bookworm   registry bytes on warm start:  44.4% of today (   84 range reqs; today   33)  | coalesced <128K gaps:  47.6% (  42 reqs) | files openable with zero network:  71.3% of files,  61.8% of bytes | median deflate block 16.9 KiB compressed
+library/nginx:1.29.1                   registry bytes on warm start:  30.4% of today (   75 range reqs; today   52)  | coalesced <128K gaps:  31.8% (  39 reqs) | files openable with zero network:  65.3% of files,  73.7% of bytes | median deflate block 18.6 KiB compressed
+library/node:22.20.0-bookworm-slim     registry bytes on warm start:  41.7% of today (   12 range reqs; today   58)  | coalesced <128K gaps:  41.8% (   8 reqs) | files openable with zero network:  93.1% of files,  43.2% of bytes | median deflate block 19.7 KiB compressed
+library/redis:8.0.3                    registry bytes on warm start:  55.2% of today (   64 range reqs; today   36)  | coalesced <128K gaps:  56.7% (  32 reqs) | files openable with zero network:  62.4% of files,  49.2% of bytes | median deflate block 17.8 KiB compressed
+library/traefik:v3.4.1                 registry bytes on warm start:  93.0% of today (   10 range reqs; today   53)  | coalesced <128K gaps:  93.0% (  10 reqs) | files openable with zero network:  99.8% of files,   0.5% of bytes | median deflate block 21.3 KiB compressed
+library/postgres:17.6                  registry bytes on warm start:  19.2% of today (   56 range reqs; today  119)  | coalesced <128K gaps:  19.8% (  32 reqs) | files openable with zero network:  75.1% of files,  85.3% of bytes | median deflate block 19.6 KiB compressed

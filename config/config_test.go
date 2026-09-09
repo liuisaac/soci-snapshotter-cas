@@ -97,9 +97,24 @@ func TestConfigDefaults(t *testing.T) {
 			actual:   cfg.CASConfig.Enable,
 		},
 		{
+			name:     "cas retention",
+			expected: defaultCASRetention,
+			actual:   cfg.CASConfig.Retention,
+		},
+		{
 			name:     "cas max bytes",
 			expected: int64(defaultCASMaxBytes),
 			actual:   cfg.CASConfig.MaxBytes,
+		},
+		{
+			name:     "cas namespace scoped",
+			expected: defaultCASNamespaceScoped,
+			actual:   cfg.CASConfig.NamespaceScoped,
+		},
+		{
+			name:     "cas max open files",
+			expected: defaultCASMaxOpenFiles,
+			actual:   cfg.CASConfig.MaxOpenFiles,
 		},
 		{
 			name:     "cas publish workers",

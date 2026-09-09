@@ -456,6 +456,10 @@ func (fs *bindFs) CleanImage(ctx context.Context, digest string) error {
 	return nil
 }
 
+func (fs *bindFs) ReleaseLayer(ctx context.Context, layerDigest string) error {
+	return nil
+}
+
 func dummyFileSystem() FileSystem { return &dummyFs{} }
 
 type dummyFs struct{}
@@ -489,6 +493,10 @@ func (fs *dummyFs) IDMapMountLocal(ctx context.Context, mountpoint, activeLayerI
 }
 
 func (fs *dummyFs) CleanImage(ctx context.Context, digest string) error {
+	return nil
+}
+
+func (fs *dummyFs) ReleaseLayer(ctx context.Context, layerDigest string) error {
 	return nil
 }
 
