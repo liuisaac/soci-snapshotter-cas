@@ -1,0 +1,23 @@
+# group	image_a (already on node)	image_b (being pulled)
+# Pairs marked "blocked" could not be fetched from the sandbox these results
+# came from (its network allowed Docker Hub only). Uncomment them to run them yourself.
+ml	pytorch/pytorch:2.4.0-cuda12.1-cudnn9-runtime	pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime
+ml	pytorch/pytorch:2.5.0-cuda12.4-cudnn9-runtime	pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+ml	pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime	pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+ml	vllm/vllm-openai:v0.6.3	vllm/vllm-openai:v0.6.3.post1
+ml	vllm/vllm-openai:v0.8.4	vllm/vllm-openai:v0.8.5
+ml	rayproject/ray:2.40.0-py311-gpu	rayproject/ray:2.41.0-py311-gpu
+ml	ollama/ollama:0.5.7	ollama/ollama:0.5.8
+# blocked: ml	ghcr.io/huggingface/text-generation-inference:3.0.0	ghcr.io/huggingface/text-generation-inference:3.0.1
+# blocked: ml	nvcr.io/nvidia/tritonserver:24.08-py3	nvcr.io/nvidia/tritonserver:24.09-py3
+data	apache/spark:3.5.1	apache/spark:3.5.2
+data	apache/spark:3.5.2-scala2.12-java17-ubuntu	apache/spark:3.5.2-scala2.12-java17-python3-ubuntu
+data	flink:1.19.0-java11	flink:1.19.1-java11
+data	flink:1.20.0-scala_2.12-java11	flink:1.20.0-scala_2.12-java17
+svc	grafana/grafana:11.2.0	grafana/grafana:11.2.1
+# blocked: svc	quay.io/argoproj/argocd:v2.12.3	quay.io/argoproj/argocd:v2.12.4
+svc	prom/prometheus:v2.54.0	prom/prometheus:v2.54.1
+svc	temporalio/server:1.25.0	temporalio/server:1.25.1
+svc	python:3.12.10-slim-bookworm	python:3.12.11-slim-bookworm
+svc	nginx:1.29.0	nginx:1.29.1
+svc	traefik:v3.4.0	traefik:v3.4.1
