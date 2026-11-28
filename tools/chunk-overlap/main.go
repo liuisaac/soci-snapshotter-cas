@@ -43,6 +43,7 @@ import (
 const (
 	smallFileMax = 16 << 10
 	wholeFileMax = 1 << 20
+	fixedSize    = 512 << 10 // fixed-size control for files > 1 MiB
 )
 
 var (
@@ -216,7 +217,13 @@ type layerStats struct {
 	MetaZstd     int64 // meta bytes compressed with zstd in one stream
 	Files        int64
 	chunks       []chunkRef // in order, with duplicates
-	payload      []piece    // every payload run, in tar order
+	// Inputs for the alternative policies (see policies below). Files of
+	// 16 KiB to 1 MiB are one object under every policy, so only the small
+	// and large files need extra objects.
+	smallWhole []chunkRef // one object per file < 16 KiB
+	largeWhole []chunkRef // one object per file > 1 MiB
+	largeFixed []chunkRef // files > 1 MiB cut every 512 KiB
+	payload    []piece    // every payload run, in tar order
 }
 
 type chunkRef struct {
@@ -224,7 +231,14 @@ type chunkRef struct {
 	size   int64
 	zsize  int64
 	pieces []piece
+	kind   int // kindPacked, kindWhole or kindLargeCDC
 }
+
+const (
+	kindPacked   = iota // part of the packed small-file stream
+	kindWhole           // a whole 16 KiB - 1 MiB file
+	kindLargeCDC        // FastCDC piece of a > 1 MiB file
+)
 
 // countingReader tracks how many tar bytes were consumed and copies every
 // non-payload byte to meta, so meta can be compressed the way the index
@@ -268,12 +282,13 @@ func chunkLayer(l v1.Layer) (*layerStats, error) {
 	}
 	cr := &countingReader{r: rc, meta: metaZ}
 	st := &layerStats{}
+	kind := kindPacked
 	emit := func(b []byte, ps []piece) {
 		t := time.Now()
 		d := sha256.Sum256(b)
 		hashNanos.Add(int64(time.Since(t)))
 		hashBytes.Add(int64(len(b)))
-		st.chunks = append(st.chunks, chunkRef{d: d, size: int64(len(b)), zsize: zstdSize(b), pieces: ps})
+		st.chunks = append(st.chunks, chunkRef{d: d, size: int64(len(b)), zsize: zstdSize(b), pieces: ps, kind: kind})
 	}
 	small := &stream{c: smallCDC, emit: emit}
 	tr := tar.NewReader(cr)
@@ -304,19 +319,43 @@ func chunkLayer(l v1.Layer) (*layerStats, error) {
 			if err != nil {
 				return nil, err
 			}
+			kind = kindPacked
 			small.write(b, off)
+			if len(b) > 0 {
+				st.smallWhole = append(st.smallWhole, chunkRef{d: sha256.Sum256(b), size: int64(len(b))})
+			}
 		case h.Size <= wholeFileMax:
 			b, err := io.ReadAll(tr)
 			if err != nil {
 				return nil, err
 			}
+			kind = kindWhole
 			emit(b, []piece{{off, int64(len(b))}})
 		default:
-			large := &stream{c: largeCDC, emit: emit}
+			large := &stream{c: largeCDC, emit: func(b []byte, ps []piece) { kind = kindLargeCDC; emit(b, ps) }}
+			whole, fixed := sha256.New(), sha256.New()
+			var fixedN int64
+			cutFixed := func() {
+				var d digestT
+				fixed.Sum(d[:0])
+				st.largeFixed = append(st.largeFixed, chunkRef{d: d, size: fixedN})
+				fixed.Reset()
+				fixedN = 0
+			}
 			pos := off
 			for {
 				n, err := tr.Read(buf)
 				large.write(buf[:n], pos)
+				whole.Write(buf[:n])
+				for p := buf[:n]; len(p) > 0; {
+					k := min(int64(len(p)), fixedSize-fixedN)
+					fixed.Write(p[:k])
+					fixedN += k
+					p = p[k:]
+					if fixedN == fixedSize {
+						cutFixed()
+					}
+				}
 				pos += int64(n)
 				if err == io.EOF {
 					break
@@ -326,8 +365,15 @@ func chunkLayer(l v1.Layer) (*layerStats, error) {
 				}
 			}
 			large.flush()
+			if fixedN > 0 {
+				cutFixed()
+			}
+			var d digestT
+			whole.Sum(d[:0])
+			st.largeWhole = append(st.largeWhole, chunkRef{d: d, size: h.Size})
 		}
 	}
+	kind = kindPacked
 	small.flush()
 	// drain the trailer and any padding so TarBytes is the full stream
 	if _, err := io.Copy(io.Discard, cr); err != nil {
@@ -535,7 +581,99 @@ type result struct {
 	CPUZstdDecSecPerGB float64 `json:"cpu_zstd_decode_sec_per_gb"`
 	ZstdRatioAllChunks float64 `json:"zstd_ratio_all_chunks"`
 
+	// The same pair under each chunking policy (see policies).
+	Policies []policyResult `json:"policies"`
+
 	Seconds float64 `json:"seconds"`
+}
+
+// policyResult is overlap and disk for one chunking policy. zstd disk is an
+// estimate: each policy's raw bytes times the zstd ratio measured on the
+// default policy's chunks for this pair (the bytes are the same files).
+type policyResult struct {
+	Name             string  `json:"name"`
+	OverlapPctOfTar  float64 `json:"overlap_pct_of_rest_tar"`
+	NodeObjects      int     `json:"node_objects"`
+	MeanObjectKiB    float64 `json:"mean_object_kib"`
+	NodeDiskRawX     float64 `json:"node_disk_raw_over_today"`
+	NodeDiskZstdEstX float64 `json:"node_disk_zstd_est_over_today"`
+}
+
+// policies picks a layer's objects under each chunking policy. Every policy
+// keeps files of 16 KiB to 1 MiB whole; they differ in small and large files.
+var policies = []struct {
+	name string
+	pick func(*layerStats) []chunkRef
+}{
+	// small files packed with CDC, large files CDC (the fork's design doc)
+	{"packed-small+cdc", func(st *layerStats) []chunkRef { return st.chunks }},
+	// every small file its own object, large files CDC (semantic-soci-cas)
+	{"file-small+cdc", func(st *layerStats) []chunkRef {
+		out := append([]chunkRef(nil), st.smallWhole...)
+		for _, c := range st.chunks {
+			if c.kind != kindPacked {
+				out = append(out, c)
+			}
+		}
+		return out
+	}},
+	// every file one object, no CDC anywhere
+	{"whole-file", func(st *layerStats) []chunkRef {
+		out := append(append([]chunkRef(nil), st.smallWhole...), st.largeWhole...)
+		for _, c := range st.chunks {
+			if c.kind == kindWhole {
+				out = append(out, c)
+			}
+		}
+		return out
+	}},
+	// every small file its own object, large files fixed 512 KiB pieces
+	{"file-small+fixed512k", func(st *layerStats) []chunkRef {
+		out := append(append([]chunkRef(nil), st.smallWhole...), st.largeFixed...)
+		for _, c := range st.chunks {
+			if c.kind == kindWhole {
+				out = append(out, c)
+			}
+		}
+		return out
+	}},
+}
+
+func evalPolicy(name string, pick func(*layerStats) []chunkRef, sa, sb []*layerStats, r *result, metaRaw, metaZ int64, zratio float64) policyResult {
+	inA := map[digestT]bool{}
+	var unique int64
+	for _, st := range sa {
+		for _, c := range pick(st) {
+			if !inA[c.d] {
+				inA[c.d] = true
+				unique += c.size
+			}
+		}
+	}
+	seen := map[digestT]bool{}
+	var hit int64
+	objects := len(inA)
+	for _, st := range sb {
+		for _, c := range pick(st) {
+			switch {
+			case inA[c.d]:
+				hit += c.size
+			case seen[c.d]:
+			default:
+				seen[c.d] = true
+				unique += c.size
+				objects++
+			}
+		}
+	}
+	return policyResult{
+		Name:             name,
+		OverlapPctOfTar:  pct(hit, r.RestTar),
+		NodeObjects:      objects,
+		MeanObjectKiB:    float64(unique) / float64(max(objects, 1)) / 1024,
+		NodeDiskRawX:     ratio(unique+metaRaw, r.NodeDiskToday),
+		NodeDiskZstdEstX: (float64(unique)/zratio + float64(metaZ)) / float64(max(r.NodeDiskToday, 1)),
+	}
 }
 
 func pct(a, b int64) float64 {
@@ -701,6 +839,9 @@ func main() {
 	r.CPUZstdEncSecPerGB = float64(zencNanos.Load()) / 1e9 / gbf(&zencBytes)
 	r.CPUZstdDecSecPerGB = float64(zdecNanos.Load()) / 1e9 / gbf(&zencBytes)
 	r.ZstdRatioAllChunks = ratio(allRaw, allZ)
+	for _, p := range policies {
+		r.Policies = append(r.Policies, evalPolicy(p.name, p.pick, sa, sb, &r, aMeta+r.RestMeta, aMetaZ+restMetaZ, r.ZstdRatioAllChunks))
+	}
 	r.Seconds = time.Since(start).Seconds()
 
 	mb := func(n int64) string { return fmt.Sprintf("%.0f MB", float64(n)/1e6) }
@@ -720,6 +861,10 @@ func main() {
 	}
 	fmt.Fprintf(os.Stderr, "  CPU per GB: sha256 %.2fs, zstd encode %.2fs, decode %.2fs; zstd ratio %.2fx\n",
 		r.CPUSha256SecPerGB, r.CPUZstdEncSecPerGB, r.CPUZstdDecSecPerGB, r.ZstdRatioAllChunks)
+	for _, p := range r.Policies {
+		fmt.Fprintf(os.Stderr, "  policy %-22s overlap %5.1f%%, %7d objects (mean %6.0f KiB), node disk raw %.2fx, zstd est %.2fx\n",
+			p.Name, p.OverlapPctOfTar, p.NodeObjects, p.MeanObjectKiB, p.NodeDiskRawX, p.NodeDiskZstdEstX)
+	}
 	enc := json.NewEncoder(os.Stdout)
 	if err := enc.Encode(r); err != nil {
 		log.Fatal(err)

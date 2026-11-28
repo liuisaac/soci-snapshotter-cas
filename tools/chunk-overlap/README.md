@@ -14,6 +14,11 @@ For each pair (A already on the node, B being pulled), it works out:
    It reports this for B's new layers and for the whole pair (A included), which is the number that matters on a node.
 4. Fetch cost of B's new layers with A resident, if a fetch could start and stop every 4 MiB (today's span size), 1 MiB, 256 KiB or 64 KiB (about one deflate block). It reports bytes and range requests, with adjacent units coalesced into one request, in two cases: tar headers carried in the index, or headers fetched from the registry.
 5. CPU per GB for SHA-256, zstd encode and zstd decode.
+6. The same overlap and disk under four chunking policies, computed from one pass over each layer. Files of 16 KiB to 1 MiB are one object under every policy.
+   - `packed-small+cdc`: the default above. Small files are packed with CDC, and large files use FastCDC.
+   - `file-small+cdc`: every small file is its own object, and large files use FastCDC. This is the `semantic-soci-cas-0.2.0` profile.
+   - `whole-file`: every file is one object. No CDC anywhere.
+   - `file-small+fixed512k`: every small file is its own object, and large files are cut every 512 KiB.
 
 `-latency IMAGE` times sequential range GETs of 64 KiB to 4 MiB against the image's largest blob.
 
@@ -82,7 +87,7 @@ Registry bytes (% of today) and range requests for B's new layers with A residen
 | `rayproject/ray:2.41.0-py311-gpu` | 519 | 56% (43) / 81% (38) | 49% (89) / 70% (141) | 44% (202) / 60% (433) | 41% (535) / 52% (1470) |
 | `ollama/ollama:0.5.8` | 781 | 48% (56) / 48% (59) | 42% (62) / 42% (65) | 40% (146) / 40% (151) | 39% (181) / 39% (185) |
 
-CPU per GB of chunk data (median over pairs, this machine): sha256 0.68s, zstd encode 8.58s, zstd decode 1.75s; zstd ratio 1.90×.
+CPU per GB of chunk data (median over pairs, this machine): sha256 0.67s, zstd encode 9.20s, zstd decode 1.78s; zstd ratio 1.90×.
 
 ### Spark / Flink
 
@@ -105,7 +110,7 @@ Registry bytes (% of today) and range requests for B's new layers with A residen
 | `flink:1.19.1-java11` | 198 | 61% (28) / 62% (29) | 45% (62) / 48% (62) | 39% (95) / 42% (114) | 37% (142) / 39% (230) |
 | `flink:1.20.0-scala_2.12-java17` | 178 | 11% (6) / 22% (22) | 10% (10) / 15% (31) | 9% (15) / 12% (61) | 9% (21) / 10% (111) |
 
-CPU per GB of chunk data (median over pairs, this machine): sha256 0.70s, zstd encode 8.25s, zstd decode 1.30s; zstd ratio 1.60×.
+CPU per GB of chunk data (median over pairs, this machine): sha256 0.69s, zstd encode 8.55s, zstd decode 1.31s; zstd ratio 1.60×.
 
 ### CI-rebuilt microservices
 
@@ -132,7 +137,35 @@ Registry bytes (% of today) and range requests for B's new layers with A residen
 | `nginx:1.29.1` | 53 | 68% (7) / 81% (9) | 51% (21) / 67% (17) | 36% (48) / 53% (53) | 30% (78) / 43% (161) |
 | `traefik:v3.4.1` | 54 | 93% (3) / 94% (5) | 90% (4) / 91% (6) | 88% (7) / 89% (9) | 88% (8) / 89% (11) |
 
-CPU per GB of chunk data (median over pairs, this machine): sha256 0.69s, zstd encode 8.71s, zstd decode 1.83s; zstd ratio 2.57×.
+CPU per GB of chunk data (median over pairs, this machine): sha256 0.67s, zstd encode 8.58s, zstd decode 1.76s; zstd ratio 2.57×.
+
+### Chunking policy: overlap beyond chainID, objects on node, node disk (zstd est.) ÷ today
+
+| Group | B | packed-small+cdc | file-small+cdc | whole-file | file-small+fixed512k |
+|---|---|---:|---:|---:|---:|
+| ML version bumps | `pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime` | 44.0%, 29,885 obj, 0.77× | 44.5%, 80,293 obj, 0.77× | 4.3%, 65,648 obj, 1.03× | 27.2%, 85,729 obj, 0.87× |
+| ML version bumps | `pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime` | 90.8%, 20,591 obj, 0.52× | 91.2%, 61,309 obj, 0.52× | 73.0%, 52,224 obj, 0.63× | 81.7%, 64,334 obj, 0.58× |
+| ML version bumps | `pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime` | 61.6%, 25,942 obj, 0.67× | 62.3%, 74,418 obj, 0.66× | 53.4%, 62,985 obj, 0.72× | 57.9%, 77,289 obj, 0.69× |
+| ML version bumps | `vllm/vllm-openai:v0.6.3.post1` | 95.3%, 36,743 obj, 0.55× | 95.9%, 97,262 obj, 0.55× | 94.0%, 82,905 obj, 0.58× | 94.0%, 101,068 obj, 0.58× |
+| ML version bumps | `vllm/vllm-openai:v0.8.5` | 87.9%, 35,972 obj, 0.52× | 87.9%, 85,749 obj, 0.52× | 84.9%, 63,835 obj, 0.63× | 84.9%, 95,468 obj, 0.62× |
+| ML version bumps | `rayproject/ray:2.41.0-py311-gpu` | 68.7%, 30,310 obj, 0.55× | 70.1%, 72,816 obj, 0.55× | 69.0%, 59,772 obj, 0.70× | 69.2%, 79,950 obj, 0.69× |
+| ML version bumps | `ollama/ollama:0.5.8` | 61.0%, 8,148 obj, 0.63× | 61.0%, 11,058 obj, 0.63× | 28.8%, 4,577 obj, 0.82× | 28.8%, 15,082 obj, 0.82× |
+| Spark / Flink | `apache/spark:3.5.2` | 75.9%, 5,382 obj, 0.61× | 76.8%, 15,332 obj, 0.61× | 67.8%, 13,950 obj, 0.65× | 69.7%, 15,687 obj, 0.65× |
+| Spark / Flink | `apache/spark:3.5.2-scala2.12-java17-python3-ubuntu` | 0.7%, 4,834 obj, 0.63× | 0.8%, 15,402 obj, 0.63× | 0.8%, 14,037 obj, 0.63× | 0.8%, 15,603 obj, 0.63× |
+| Spark / Flink | `flink:1.19.1-java11` | 63.7%, 2,816 obj, 0.63× | 64.2%, 7,147 obj, 0.62× | 14.0%, 5,755 obj, 0.93× | 14.5%, 8,302 obj, 0.93× |
+| Spark / Flink | `flink:1.20.0-scala_2.12-java17` | 80.1%, 2,455 obj, 0.59× | 80.1%, 6,263 obj, 0.59× | 80.1%, 5,024 obj, 0.63× | 80.1%, 6,588 obj, 0.63× |
+| CI-rebuilt microservices | `grafana/grafana:11.2.1` | 45.0%, 2,015 obj, 0.77× | 45.8%, 9,796 obj, 0.77× | 32.1%, 8,839 obj, 0.84× | 38.7%, 10,067 obj, 0.80× |
+| CI-rebuilt microservices | `prom/prometheus:v2.54.1` | 18.5%, 789 obj, 0.89× | 18.5%, 1,683 obj, 0.89× | 0.0%, 926 obj, 0.99× | 1.9%, 1,954 obj, 0.98× |
+| CI-rebuilt microservices | `temporalio/server:1.25.1` | 30.8%, 904 obj, 0.84× | 30.8%, 1,887 obj, 0.84× | 0.0%, 1,057 obj, 0.99× | 28.9%, 2,069 obj, 0.85× |
+| CI-rebuilt microservices | `python:3.12.11-slim-bookworm` | 59.3%, 1,721 obj, 0.73× | 60.9%, 5,872 obj, 0.72× | 60.2%, 5,793 obj, 0.72× | 60.7%, 5,892 obj, 0.72× |
+| CI-rebuilt microservices | `nginx:1.29.1` | 72.2%, 1,524 obj, 0.65× | 73.1%, 5,057 obj, 0.65× | 72.7%, 4,875 obj, 0.65× | 72.9%, 5,119 obj, 0.65× |
+| CI-rebuilt microservices | `traefik:v3.4.1` | 12.1%, 673 obj, 0.89× | 12.1%, 1,226 obj, 0.89× | 0.5%, 586 obj, 0.94× | 0.5%, 1,414 obj, 0.94× |
+
+ML version bumps: median overlap points that packed-small+cdc adds over each policy: file-small+cdc -0.5, whole-file +8.2, file-small+fixed512k +3.7.
+
+Spark / Flink: median overlap points that packed-small+cdc adds over each policy: file-small+cdc -0.3, whole-file +4.0, file-small+fixed512k +3.1.
+
+CI-rebuilt microservices: median overlap points that packed-small+cdc adds over each policy: file-small+cdc -0.4, whole-file +12.3, file-small+fixed512k +4.1.
 
 ### Range-request latency (sequential, median of 15)
 
@@ -142,14 +175,20 @@ CPU per GB of chunk data (median over pairs, this machine): sha256 0.69s, zstd e
 | `pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime` | 42 ms (2 MB/s) | 43 ms (6 MB/s) | 60 ms (17 MB/s) | 173 ms (24 MB/s) |
 | `flink:1.19.1-java11` | 188 ms (0 MB/s) | 184 ms (1 MB/s) | 182 ms (6 MB/s) | 182 ms (23 MB/s) |
 
-
 ## What the numbers say
 
 1. **Overlap.** ML version bumps overlap 44–95% beyond chainID (median 69%), Spark and Flink bumps 64–80%, microservices 12–72% (median 38%). Go static binaries (traefik 12%, prometheus 19%) fall under a 20% bar. The Spark `-python3` control shares 83% by chainID and only 0.7% of the rest, as expected.
 2. **Disk passes only with compression at rest.** Raw chunks used more disk than today in 14 of 17 pairs. With zstd per chunk, **every pair is at or below today's disk**: ML 0.49–0.69×, Spark/Flink 0.50–1.00×, services 0.67–0.94×. That's because zstd level 3 on a chunk compresses better than gzip did on the whole layer, and dedupe then adds to that. So zstd at rest is a requirement, not an option.
 3. **CPU is the new cost.** zstd encode was about 8.5 s per GB per core here (roughly 115 MB/s), decode 1.3–1.8 s per GB, and SHA-256 0.7 s per GB. Today soci writes fetched spans to disk as they arrive. A CAS has to hash and compress every new chunk, so a cold 6 GB uncompressed ML image costs about 50 core-seconds of zstd plus about 4 of SHA-256. Spread that over the background fetch and cap it with a small worker pool, or use a faster level. Measure the end-to-end effect on a real node before claiming no regression.
 4. **Fetch granularity matters less for ML than the fork's design assumed.** For ML, most of the saving shows up at today's 4 MiB span size, because reused content sits in large files: pytorch fetches 45% of today at 4 MiB and 39% at 64 KiB, vllm 9% and 5%. Headers barely change anything there. Debian-based services need finer entry and carried headers to see the saving (nginx 81% → 30%, python 100% → 45%). **An ML-first prototype could keep span-granular fetch** and skip spans whose chunks are all resident. That avoids block tables and inflate-with-dictionary for the first version.
-5. **Range requests.** soci today sends one GET per span. With coalescing, 4 MiB and 1 MiB units always needed fewer requests than today. At 64 KiB with headers fetched, several services and Ray need 1.7–4.5× today's request count. Each request costs a 40–190 ms floor here (64 KiB took as long as 256 KiB). So 256 KiB–1 MiB is the sweet spot, and finer entry needs coalescing to pay off.
+5. **CDC is worth it, and whole-file hashing isn't enough.** The medians understate this, because the loss comes from one changed big file per image:
+   - Whole-file hashing drops **pytorch 2.4.1 from 44% to 4%**, **ollama from 61% to 29%**, **flink 1.19.1 from 64% to 14%**, and Go services to about 0% (prometheus, temporal, traefik).
+   - The changed files there are large: libtorch, CUDA libraries, the ollama binary, Flink's dist jar, static Go binaries. Each is a handful of edits inside hundreds of MB, and CDC keeps most of it.
+   - Fixed 512 KiB pieces recover only part of that (pytorch 27%, prometheus 2%), because an insertion shifts every later cut.
+   - Where whole-file is close (vllm, ray, nginx, python), the changes are whole files added or replaced, so CDC costs nothing extra.
+   - Median overlap that CDC adds over whole-file is +8 points for ML, +4 for Spark/Flink and +12 for services, with 25–60 points on the images above. In disk terms, whole-file leaves the pair at 0.63–1.03× of today for ML, where CDC gets 0.52–0.77×.
+6. **Packing small files barely matters for overlap.** Giving each small file its own object recovers 0–1.6 points, but it means 2.5–5× more objects on the node (pytorch: 80K vs 30K). Packing is worth keeping for inode and index cost, but it's a second-order choice. The zstd figures in the policy table are estimates (each policy's raw bytes times the measured zstd ratio), so compare the policies with each other rather than against the measured column above.
+7. **Range requests.** soci today sends one GET per span. With coalescing, 4 MiB and 1 MiB units always needed fewer requests than today. At 64 KiB with headers fetched, several services and Ray need 1.7–4.5× today's request count. Each request costs a 40–190 ms floor here (64 KiB took as long as 256 KiB). So 256 KiB–1 MiB is the sweet spot, and finer entry needs coalescing to pay off.
 
 ## Feasibility checks still open
 

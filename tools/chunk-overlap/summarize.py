@@ -47,6 +47,31 @@ for g, title in GROUPS.items():
         med = lambda i: statistics.median(c[i] for c in cpu)
         print(f"\nCPU per GB of chunk data (median over pairs, this machine): sha256 {med(0):.2f}s, zstd encode {med(1):.2f}s, zstd decode {med(2):.2f}s; zstd ratio {med(3):.2f}×.")
 
+# Chunking policies side by side, if the results have them.
+prow = []
+for g, title in GROUPS.items():
+    f = d / f"{g}.jsonl"
+    if f.exists():
+        prow += [(title, json.loads(x)) for x in f.read_text().splitlines() if x.strip()]
+prow = [(t, r) for t, r in prow if r.get("policies")]
+if prow:
+    names = [p["name"] for p in prow[0][1]["policies"]]
+    print("\n### Chunking policy: overlap beyond chainID, objects on node, node disk (zstd est.) ÷ today\n")
+    print("| Group | B | " + " | ".join(names) + " |")
+    print("|---|---|" + "---:|" * len(names))
+    for t, r in prow:
+        cells = " | ".join(f"{p['overlap_pct_of_rest_tar']:.1f}%, {p['node_objects']:,} obj, {p['node_disk_zstd_est_over_today']:.2f}×" for p in r["policies"])
+        print(f"| {t} | `{r['image_b']}` | {cells} |")
+    for t in GROUPS.values():
+        rs = [r for tt, r in prow if tt == t]
+        if not rs:
+            continue
+        line = []
+        for i, n in enumerate(names):
+            gain = [r["policies"][0]["overlap_pct_of_rest_tar"] - r["policies"][i]["overlap_pct_of_rest_tar"] for r in rs]
+            line.append(f"{n} {statistics.median(gain):+.1f}")
+        print(f"\n{t}: median overlap points that {names[0]} adds over each policy: " + ", ".join(line[1:]) + ".")
+
 lat = d / "latency.jsonl"
 if lat.exists():
     print("\n### Range-request latency (sequential, median of 15)\n")
